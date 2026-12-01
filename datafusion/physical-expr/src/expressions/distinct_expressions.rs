@@ -342,14 +342,24 @@ impl Accumulator for DistinctArrayAggAccumulator {
         if states.is_empty() {
             return Ok(());
         };
+        assert_eq!(
+            states.len(),
+            1,
+            "array_agg_distinct states must contain single array"
+        );
 
-        for array in states {
-            for j in 0..array.len() {
-                self.values.insert(ScalarValue::try_from_array(array, j)?);
+        let array = &states[0];
+        (0..array.len()).try_for_each(|i| {
+            let scalar = ScalarValue::try_from_array(array, i)?;
+            if let ScalarValue::List(Some(values), _) = scalar {
+                self.values.extend(*values);
+                Ok(())
+            } else {
+                Err(DataFusionError::Internal(
+                    "array_agg_distinct state must be list".to_string(),
+                ))
             }
-        }
-
-        Ok(())
+        })
     }
 
     fn evaluate(&self) -> Result<ScalarValue> {
@@ -886,6 +896,10 @@ mod tests {
         ));
         let actual = aggregate(&batch, agg)?;
 
+        compare_list_contents(expected, actual)
+    }
+
+    fn compare_list_contents(expected: ScalarValue, actual: ScalarValue) -> Result<()> {
         match (expected, actual) {
             (ScalarValue::List(Some(mut e), _), ScalarValue::List(Some(mut a), _)) => {
                 // workaround lack of Ord of ScalarValue
@@ -904,6 +918,80 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    fn check_merge_distinct_array_agg(
+        input1: ArrayRef,
+        input2: ArrayRef,
+        expected: ScalarValue,
+        datatype: DataType,
+    ) -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", datatype.clone(), false)]);
+        let agg = Arc::new(DistinctArrayAgg::new(
+            col("a", &schema)?,
+            "bla".to_string(),
+            datatype,
+        ));
+
+        let mut accum1 = agg.create_accumulator()?;
+        let mut accum2 = agg.create_accumulator()?;
+
+        accum1.update_batch(&[input1])?;
+        accum2.update_batch(&[input2])?;
+
+        let state = accum2
+            .state()?
+            .iter()
+            .map(|s| s.to_array())
+            .collect::<Vec<_>>();
+        accum1.merge_batch(&state)?;
+
+        compare_list_contents(expected, accum1.evaluate()?)
+    }
+
+    #[test]
+    fn merge_distinct_array_agg_i32() -> Result<()> {
+        let col1: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 7, 4, 5, 2]));
+        let col2: ArrayRef = Arc::new(Int32Array::from(vec![1, 3, 7, 8, 4]));
+
+        let out = ScalarValue::List(
+            Some(Box::new(
+                [1, 2, 3, 4, 5, 7, 8]
+                    .into_iter()
+                    .map(|v| ScalarValue::Int32(Some(v)))
+                    .collect(),
+            )),
+            Box::new(DataType::Int32),
+        );
+
+        check_merge_distinct_array_agg(col1, col2, out, DataType::Int32)
+    }
+
+    #[test]
+    fn merge_distinct_array_agg_nested() -> Result<()> {
+        let item = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+        let list = |values: Vec<i32>| {
+            ScalarValue::List(
+                Some(Box::new(
+                    values.into_iter().map(ScalarValue::from).collect(),
+                )),
+                Box::new(DataType::Int32),
+            )
+        };
+
+        let input1 = ScalarValue::iter_to_array(vec![list(vec![1, 2]), list(vec![3])])?;
+        let input2 = ScalarValue::iter_to_array(vec![list(vec![3]), list(vec![4, 5])])?;
+
+        let out = ScalarValue::List(
+            Some(Box::new(vec![
+                list(vec![1, 2]),
+                list(vec![3]),
+                list(vec![4, 5]),
+            ])),
+            Box::new(item.clone()),
+        );
+
+        check_merge_distinct_array_agg(input1, input2, out, item)
     }
 
     #[test]
