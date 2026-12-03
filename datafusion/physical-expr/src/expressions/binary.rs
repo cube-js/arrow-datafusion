@@ -1402,6 +1402,21 @@ impl PhysicalExpr for BinaryExpr {
                 // if left is literal and right is array - use scalar operations
                 self.evaluate_scalar_array(scalar, array.as_ref())
             }
+            (ColumnarValue::Array(first_arr), ColumnarValue::Array(second_arr))
+                if first_arr.len() != second_arr.len() =>
+            {
+                if first_arr.len() == 1 {
+                    match ScalarValue::try_from_array(first_arr, 0) {
+                        Ok(scalar) => self.evaluate_scalar_array(&scalar, second_arr)?,
+                        _ => None,
+                    }
+                } else {
+                    match ScalarValue::try_from_array(second_arr, 0) {
+                        Ok(scalar) => self.evaluate_array_scalar(first_arr, &scalar)?,
+                        _ => None,
+                    }
+                }
+            }
             (_, _) => None, // default to array implementation
         };
 
