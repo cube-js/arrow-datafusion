@@ -28,11 +28,11 @@ use arrow::{
     datatypes::DataType,
     datatypes::Field,
 };
+use datafusion_common::Result;
 use datafusion_common::ScalarValue;
-use datafusion_common::{DataFusionError, Result};
 use datafusion_expr::Accumulator;
 
-use super::{format_state_name, StatsType};
+use super::{format_state_name, stats::merge_mean, StatsType};
 
 /// COVAR and COVAR_SAMP aggregate expression
 #[derive(Debug)]
@@ -248,40 +248,22 @@ impl Accumulator for CovarianceAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values1 = &cast(&values[0], &DataType::Float64)?;
         let values2 = &cast(&values[1], &DataType::Float64)?;
+        let arr1 = values1.as_any().downcast_ref::<Float64Array>().unwrap();
+        let arr2 = values2.as_any().downcast_ref::<Float64Array>().unwrap();
 
-        let mut arr1 = values1
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap()
-            .iter()
-            .flatten();
-        let mut arr2 = values2
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap()
-            .iter()
-            .flatten();
-
-        for _i in 0..values1.len() {
-            let value1 = arr1.next();
-            let value2 = arr2.next();
-
-            if value1.is_none() || value2.is_none() {
-                if value1.is_none() && value2.is_none() {
-                    continue;
-                } else {
-                    return Err(DataFusionError::Internal(
-                        "The two columns are not aligned".to_string(),
-                    ));
-                }
-            }
+        // A row with NULL in either column is skipped as a whole, as in PostgreSQL.
+        for (value1, value2) in arr1.iter().zip(arr2.iter()) {
+            let (value1, value2) = match (value1, value2) {
+                (Some(value1), Some(value2)) => (value1, value2),
+                _ => continue,
+            };
 
             let new_count = self.count + 1;
-            let delta1 = value1.unwrap() - self.mean1;
+            let delta1 = value1 - self.mean1;
             let new_mean1 = delta1 / new_count as f64 + self.mean1;
-            let delta2 = value2.unwrap() - self.mean2;
+            let delta2 = value2 - self.mean2;
             let new_mean2 = delta2 / new_count as f64 + self.mean2;
-            let new_c = delta1 * (value2.unwrap() - new_mean2) + self.algo_const;
+            let new_c = delta1 * (value2 - new_mean2) + self.algo_const;
 
             self.count += 1;
             self.mean1 = new_mean1;
@@ -304,10 +286,8 @@ impl Accumulator for CovarianceAccumulator {
                 continue;
             }
             let new_count = self.count + c;
-            let new_mean1 = self.mean1 * self.count as f64 / new_count as f64
-                + means1.value(i) * c as f64 / new_count as f64;
-            let new_mean2 = self.mean2 * self.count as f64 / new_count as f64
-                + means2.value(i) * c as f64 / new_count as f64;
+            let new_mean1 = merge_mean(self.mean1, self.count, means1.value(i), c);
+            let new_mean2 = merge_mean(self.mean2, self.count, means2.value(i), c);
             let delta1 = self.mean1 - means1.value(i);
             let delta2 = self.mean2 - means2.value(i);
             let new_c = self.algo_const
@@ -323,27 +303,16 @@ impl Accumulator for CovarianceAccumulator {
     }
 
     fn evaluate(&self) -> Result<ScalarValue> {
-        let count = match self.stats_type {
+        // As in PostgreSQL: NULL for no rows, and for one row in the sample case.
+        let divisor = match self.stats_type {
             StatsType::Population => self.count,
-            StatsType::Sample => {
-                if self.count > 0 {
-                    self.count - 1
-                } else {
-                    self.count
-                }
-            }
+            StatsType::Sample => self.count.saturating_sub(1),
         };
 
-        if count <= 1 {
-            return Err(DataFusionError::Internal(
-                "At least two values are needed to calculate covariance".to_string(),
-            ));
-        }
-
-        if self.count == 0 {
+        if divisor == 0 {
             Ok(ScalarValue::Float64(None))
         } else {
-            Ok(ScalarValue::Float64(Some(self.algo_const / count as f64)))
+            Ok(ScalarValue::Float64(Some(self.algo_const / divisor as f64)))
         }
     }
 }
@@ -355,7 +324,7 @@ mod tests {
     use crate::generic_test_op2;
     use arrow::record_batch::RecordBatch;
     use arrow::{array::*, datatypes::*};
-    use datafusion_common::Result;
+    use datafusion_common::{DataFusionError, Result};
 
     #[test]
     fn covariance_f64_1() -> Result<()> {
@@ -521,7 +490,7 @@ mod tests {
             DataType::Float64,
         ));
         let actual = aggregate(&batch, agg);
-        assert!(actual.is_err());
+        assert_eq!(actual?, ScalarValue::from(2_f64));
 
         Ok(())
     }
@@ -544,7 +513,7 @@ mod tests {
             DataType::Float64,
         ));
         let actual = aggregate(&batch, agg);
-        assert!(actual.is_err());
+        assert_eq!(actual?, ScalarValue::Float64(None));
 
         Ok(())
     }
@@ -615,6 +584,94 @@ mod tests {
 
         let actual = merge(&batch1, &batch2, agg1, agg2)?;
         assert!(actual == ScalarValue::from(0.6666666666666666));
+
+        Ok(())
+    }
+
+    fn one_row_batch() -> Result<(RecordBatch, Schema)> {
+        let a: ArrayRef = Arc::new(Float64Array::from(vec![Some(1_f64), None]));
+        let b: ArrayRef = Arc::new(Float64Array::from(vec![Some(2_f64), Some(3_f64)]));
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]);
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![a, b])?;
+        Ok((batch, schema))
+    }
+
+    #[test]
+    fn covariance_pop_one_row() -> Result<()> {
+        let (batch, schema) = one_row_batch()?;
+        let agg = Arc::new(CovariancePop::new(
+            col("a", &schema)?,
+            col("b", &schema)?,
+            "bla".to_string(),
+            DataType::Float64,
+        ));
+        assert_eq!(aggregate(&batch, agg)?, ScalarValue::from(0_f64));
+
+        Ok(())
+    }
+
+    #[test]
+    fn covariance_samp_one_row() -> Result<()> {
+        let (batch, schema) = one_row_batch()?;
+        let agg = Arc::new(Covariance::new(
+            col("a", &schema)?,
+            col("b", &schema)?,
+            "bla".to_string(),
+            DataType::Float64,
+        ));
+        assert_eq!(aggregate(&batch, agg)?, ScalarValue::Float64(None));
+
+        Ok(())
+    }
+
+    #[test]
+    fn covariance_pop_empty() -> Result<()> {
+        let a: ArrayRef = Arc::new(Float64Array::from(Vec::<f64>::new()));
+        let b: ArrayRef = Arc::new(Float64Array::from(Vec::<f64>::new()));
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Float64, true),
+        ]);
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![a, b])?;
+        let agg = Arc::new(CovariancePop::new(
+            col("a", &schema)?,
+            col("b", &schema)?,
+            "bla".to_string(),
+            DataType::Float64,
+        ));
+        assert_eq!(aggregate(&batch, agg)?, ScalarValue::Float64(None));
+
+        Ok(())
+    }
+
+    #[test]
+    fn covariance_samp_merge_one_row_each() -> Result<()> {
+        let a = Arc::new(Float64Array::from(vec![1_f64]));
+        let b = Arc::new(Float64Array::from(vec![2_f64]));
+        let c = Arc::new(Float64Array::from(vec![3_f64]));
+        let d = Arc::new(Float64Array::from(vec![5_f64]));
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Float64, false),
+            Field::new("b", DataType::Float64, false),
+        ]);
+        let batch1 = RecordBatch::try_new(Arc::new(schema.clone()), vec![a, b])?;
+        let batch2 = RecordBatch::try_new(Arc::new(schema.clone()), vec![c, d])?;
+        let agg = || {
+            Ok::<_, DataFusionError>(Arc::new(Covariance::new(
+                col("a", &schema)?,
+                col("b", &schema)?,
+                "bla".to_string(),
+                DataType::Float64,
+            )))
+        };
+
+        assert_eq!(
+            merge(&batch1, &batch2, agg()?, agg()?)?,
+            ScalarValue::from(3_f64)
+        );
 
         Ok(())
     }

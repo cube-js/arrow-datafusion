@@ -244,7 +244,24 @@ pub fn create_aggregate_expr(
                     .to_string(),
             ));
         }
-        (AggregateFunction::PercentileCont, _) => {
+        (AggregateFunction::PercentileCont, true) => {
+            return Err(DataFusionError::NotImplemented(
+                "PERCENTILE_CONT(DISTINCT) aggregations are not available".to_string(),
+            ));
+        }
+        (AggregateFunction::PercentileCont, false) => {
+            // Numeric input is read as Float64, matching `return_type`
+            let within_group = within_group
+                .into_iter()
+                .map(|(expr, asc, nulls_first)| {
+                    let expr = if expr.data_type(input_schema)? != return_type {
+                        expressions::cast(expr, input_schema, return_type.clone())?
+                    } else {
+                        expr
+                    };
+                    Ok((expr, asc, nulls_first))
+                })
+                .collect::<Result<Vec<_>>>()?;
             Arc::new(expressions::PercentileCont::new(
                 // Pass in the desired percentile expr
                 name,

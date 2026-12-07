@@ -23,3 +23,9 @@ pub enum StatsType {
     /// Sample
     Sample,
 }
+
+/// Mean of two merged groups. The delta form keeps equal means exact, so that a constant
+/// column keeps a zero variance after any number of merges.
+pub(crate) fn merge_mean(mean1: f64, count1: u64, mean2: f64, count2: u64) -> f64 {
+    mean1 + (mean2 - mean1) * (count2 as f64 / (count1 + count2) as f64)
+}

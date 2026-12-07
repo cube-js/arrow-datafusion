@@ -892,21 +892,24 @@ fn create_batch_from_map(
         for y in 0..state_len {
             match mode {
                 AggregateMode::Partial => {
-                    let res = ScalarValue::iter_to_array(
-                        accumulators.group_states.iter().map(|group_state| {
-                            let x = group_state.accumulator_set[x].state().unwrap();
-                            x[y].clone()
-                        }),
-                    )?;
+                    let states = accumulators
+                        .group_states
+                        .iter()
+                        .map(|group_state| {
+                            Ok(group_state.accumulator_set[x].state()?.swap_remove(y))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let res = ScalarValue::iter_to_array(states)?;
 
                     columns.push(res);
                 }
                 AggregateMode::Final | AggregateMode::FinalPartitioned => {
-                    let res = ScalarValue::iter_to_array(
-                        accumulators.group_states.iter().map(|group_state| {
-                            group_state.accumulator_set[x].evaluate().unwrap()
-                        }),
-                    )?;
+                    let values = accumulators
+                        .group_states
+                        .iter()
+                        .map(|group_state| group_state.accumulator_set[x].evaluate())
+                        .collect::<Result<Vec<_>>>()?;
+                    let res = ScalarValue::iter_to_array(values)?;
                     columns.push(res);
                 }
             }

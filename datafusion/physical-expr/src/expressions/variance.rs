@@ -32,7 +32,7 @@ use datafusion_common::Result;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Accumulator;
 
-use super::{format_state_name, StatsType};
+use super::{format_state_name, stats::merge_mean, StatsType};
 
 /// VAR and VAR_SAMP aggregate expression
 #[derive(Debug)]
@@ -245,8 +245,7 @@ impl Accumulator for VarianceAccumulator {
                 continue;
             }
             let new_count = self.count + c;
-            let new_mean = self.mean * self.count as f64 / new_count as f64
-                + means.value(i) * c as f64 / new_count as f64;
+            let new_mean = merge_mean(self.mean, self.count, means.value(i), c);
             let delta = self.mean - means.value(i);
             let new_m2 = self.m2
                 + m2s.value(i)
