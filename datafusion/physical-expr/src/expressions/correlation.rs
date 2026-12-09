@@ -21,7 +21,12 @@ use crate::{
     expressions::{covariance::CovarianceAccumulator, stddev::StddevAccumulator},
     AggregateExpr, PhysicalExpr,
 };
-use arrow::{array::ArrayRef, datatypes::DataType, datatypes::Field};
+use arrow::{
+    array::{Array, ArrayRef},
+    compute::{and, filter, is_not_null},
+    datatypes::DataType,
+    datatypes::Field,
+};
 use datafusion_common::Result;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Accumulator;
@@ -146,7 +151,19 @@ impl Accumulator for CorrelationAccumulator {
     }
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.covar.update_batch(values)?;
+        // A row with NULL in either column is skipped as a whole, so that the covariance and
+        // both standard deviations read the same rows.
+        let values = if values[0].null_count() > 0 || values[1].null_count() > 0 {
+            let both_valid = and(&is_not_null(&values[0])?, &is_not_null(&values[1])?)?;
+            vec![
+                filter(&values[0], &both_valid)?,
+                filter(&values[1], &both_valid)?,
+            ]
+        } else {
+            values.to_vec()
+        };
+
+        self.covar.update_batch(&values)?;
         self.stddev1.update_batch(&[values[0].clone()])?;
         self.stddev2.update_batch(&[values[1].clone()])?;
         Ok(())
@@ -173,19 +190,17 @@ impl Accumulator for CorrelationAccumulator {
         let stddev1 = self.stddev1.evaluate()?;
         let stddev2 = self.stddev2.evaluate()?;
 
-        if let ScalarValue::Float64(Some(c)) = covar {
-            if let ScalarValue::Float64(Some(s1)) = stddev1 {
-                if let ScalarValue::Float64(Some(s2)) = stddev2 {
-                    if s1 == 0_f64 || s2 == 0_f64 {
-                        return Ok(ScalarValue::Float64(Some(0_f64)));
-                    } else {
-                        return Ok(ScalarValue::Float64(Some(c / s1 / s2)));
-                    }
-                }
+        match (covar, stddev1, stddev2) {
+            // As in PostgreSQL, a column with no variance gives NULL
+            (
+                ScalarValue::Float64(Some(c)),
+                ScalarValue::Float64(Some(s1)),
+                ScalarValue::Float64(Some(s2)),
+            ) if s1 != 0_f64 && s2 != 0_f64 => {
+                Ok(ScalarValue::Float64(Some(c / s1 / s2)))
             }
+            _ => Ok(ScalarValue::Float64(None)),
         }
-
-        Ok(ScalarValue::Float64(None))
     }
 }
 
@@ -348,7 +363,7 @@ mod tests {
             DataType::Float64,
         ));
         let actual = aggregate(&batch, agg);
-        assert!(actual.is_err());
+        assert_eq!(actual?, ScalarValue::from(1_f64));
 
         Ok(())
     }
@@ -371,7 +386,7 @@ mod tests {
             DataType::Float64,
         ));
         let actual = aggregate(&batch, agg);
-        assert!(actual.is_err());
+        assert_eq!(actual?, ScalarValue::Float64(None));
 
         Ok(())
     }
@@ -442,6 +457,76 @@ mod tests {
 
         let actual = merge(&batch1, &batch2, agg1, agg2)?;
         assert!(actual == ScalarValue::from(1_f64));
+
+        Ok(())
+    }
+
+    #[test]
+    fn correlation_one_row() -> Result<()> {
+        let a: ArrayRef = Arc::new(Float64Array::from(vec![Some(1_f64), None]));
+        let b: ArrayRef = Arc::new(Float64Array::from(vec![Some(2_f64), Some(3_f64)]));
+
+        generic_test_op2!(
+            a,
+            b,
+            DataType::Float64,
+            DataType::Float64,
+            Correlation,
+            ScalarValue::Float64(None),
+            DataType::Float64
+        )
+    }
+
+    #[test]
+    fn correlation_constant_column() -> Result<()> {
+        let a: ArrayRef = Arc::new(Float64Array::from(vec![1_f64, 2_f64, 3_f64]));
+        let b: ArrayRef = Arc::new(Float64Array::from(vec![5_f64, 5_f64, 5_f64]));
+
+        generic_test_op2!(
+            a,
+            b,
+            DataType::Float64,
+            DataType::Float64,
+            Correlation,
+            ScalarValue::Float64(None),
+            DataType::Float64
+        )
+    }
+
+    #[test]
+    fn correlation_constant_column_across_merges() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Float64, false),
+            Field::new("b", DataType::Float64, false),
+        ]);
+        let agg = Correlation::new(
+            col("a", &schema)?,
+            col("b", &schema)?,
+            "bla".to_string(),
+            DataType::Float64,
+        );
+
+        let mut states: Vec<Vec<ScalarValue>> = vec![];
+        // These state sizes drift a naively merged mean of 0.3
+        for a in [
+            vec![1_f64, 2_f64, 3_f64],
+            vec![4_f64, 5_f64, 6_f64, 7_f64, 8_f64, 9_f64, 10_f64],
+            vec![11_f64],
+        ] {
+            let len = a.len();
+            let a: ArrayRef = Arc::new(Float64Array::from(a));
+            let b: ArrayRef = Arc::new(Float64Array::from(vec![0.3_f64; len]));
+            let mut accum = agg.create_accumulator()?;
+            accum.update_batch(&[a, b])?;
+            states.push(accum.state()?);
+        }
+        let state_arrays = (0..states[0].len())
+            .map(|i| ScalarValue::iter_to_array(states.iter().map(|s| s[i].clone())))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut accum = agg.create_accumulator()?;
+        accum.merge_batch(&state_arrays)?;
+        assert_eq!(accum.evaluate()?, ScalarValue::Float64(None));
 
         Ok(())
     }

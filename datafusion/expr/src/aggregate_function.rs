@@ -183,7 +183,9 @@ pub fn return_type(
         AggregateFunction::ApproxPercentileContWithWeight => {
             Ok(coerced_data_types[0].clone())
         }
-        AggregateFunction::PercentileCont => Ok(within_group_types[0].clone()),
+        AggregateFunction::PercentileCont => {
+            percentile_cont_return_type(within_group_types)
+        }
         AggregateFunction::ApproxMedian => Ok(coerced_data_types[0].clone()),
         AggregateFunction::BoolAnd | AggregateFunction::BoolOr => Ok(DataType::Boolean),
     }
@@ -331,10 +333,12 @@ pub fn coerce_types(
             Ok(input_types.to_vec())
         }
         AggregateFunction::PercentileCont => {
-            if !matches!(input_types[0], DataType::Float64) {
+            // Not cast: the percentile must stay a literal, which the expression reads as f64
+            let t = &input_types[0];
+            if !(t.is_integer() || matches!(t, DataType::Float32 | DataType::Float64)) {
                 return Err(DataFusionError::Plan(format!(
-                    "The percentile argument for {:?} must be Float64, not {:?}.",
-                    agg_fun, input_types[0]
+                    "The percentile argument for {:?} must be an integer or a float, not {:?}.",
+                    agg_fun, t
                 )));
             }
             Ok(input_types.to_vec())
@@ -411,13 +415,27 @@ pub fn signature(fun: &AggregateFunction) -> Signature {
             Volatility::Immutable,
         ),
         AggregateFunction::PercentileCont => Signature::one_of(
-            // Accept a float64 percentile paired with any numeric value, plus bool values
+            // The percentile; the value to aggregate comes from WITHIN GROUP
             vec![TypeSignature::Exact(vec![DataType::Float64])],
             Volatility::Immutable,
         ),
         AggregateFunction::BoolAnd | AggregateFunction::BoolOr => {
             Signature::exact(vec![DataType::Boolean], Volatility::Immutable)
         }
+    }
+}
+
+/// function return type of `PERCENTILE_CONT ... WITHIN GROUP (ORDER BY expr)`:
+/// numeric input is read as Float64, as in PostgreSQL. Other types are kept, so that the
+/// function can still be pushed down to a data source that supports them.
+pub fn percentile_cont_return_type(within_group_types: &[DataType]) -> Result<DataType> {
+    match within_group_types {
+        [t] if t.is_numeric() => Ok(DataType::Float64),
+        [t] => Ok(t.clone()),
+        _ => Err(DataFusionError::Plan(
+            "PERCENTILE_CONT requires WITHIN GROUP (ORDER BY ...) with exactly one expression"
+                .to_string(),
+        )),
     }
 }
 
