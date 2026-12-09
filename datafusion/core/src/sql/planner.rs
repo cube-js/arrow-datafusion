@@ -1850,13 +1850,9 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         schema: &DFSchema,
         _extended_schema: Option<&DFSchema>,
     ) -> Result<Box<Expr>> {
-        let operator = parse_sql_binary_operator(&op)?;
-
-        Ok(Box::new(Expr::BinaryExpr {
-            left: self.sql_expr_to_logical_expr(left, schema, None)?,
-            op: operator,
-            right: self.sql_expr_to_logical_expr(right, schema, None)?,
-        }))
+        let left = self.sql_expr_to_logical_expr(left, schema, None)?;
+        let right = self.sql_expr_to_logical_expr(right, schema, None)?;
+        binary_op_to_logical_expr(&op, left, right, schema)
     }
 
     fn parse_sql_unary_op(
@@ -2030,7 +2026,6 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                     }
                 },
                 StackEntry::Operator(op) => {
-                    let operator = parse_sql_binary_operator(&op)?;
                     let right = eval_stack.pop().ok_or_else(|| {
                         DataFusionError::Internal(
                             "binary operator stack underflow (right)".to_string(),
@@ -2041,11 +2036,7 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                             "binary operator stack underflow (left)".to_string(),
                         )
                     })?;
-                    eval_stack.push(Box::new(Expr::BinaryExpr {
-                        left,
-                        op: operator,
-                        right,
-                    }));
+                    eval_stack.push(binary_op_to_logical_expr(&op, left, right, schema)?);
                 }
             }
         }
@@ -3662,10 +3653,108 @@ enum StackEntry {
     Operator(BinaryOperator),
 }
 
+/// A Postgres LIKE operator: `~~`, `~~*`, `!~~` or `!~~*`.
+struct PgLikeOperator {
+    negated: bool,
+    case_insensitive: bool,
+}
+
+fn pg_like_operator(op: &BinaryOperator) -> Option<PgLikeOperator> {
+    let (negated, case_insensitive) = match op {
+        BinaryOperator::PGLikeMatch => (false, false),
+        BinaryOperator::PGILikeMatch => (false, true),
+        BinaryOperator::PGNotLikeMatch => (true, false),
+        BinaryOperator::PGNotILikeMatch => (true, true),
+        _ => return None,
+    };
+    Some(PgLikeOperator {
+        negated,
+        case_insensitive,
+    })
+}
+
+/// Resolve `OPERATOR(+)` or `OPERATOR(pg_catalog.+)` to the built-in operator it names.
+fn pg_custom_operator(op: &BinaryOperator) -> Option<BinaryOperator> {
+    let BinaryOperator::PGCustomBinaryOperator(idents) = op else {
+        return None;
+    };
+    let name = match idents.as_slice() {
+        [name] => name,
+        [schema, name]
+            if schema.eq_ignore_ascii_case("pg_catalog")
+                || schema == "\"pg_catalog\"" =>
+        {
+            name
+        }
+        _ => return None,
+    };
+    Some(match name.as_str() {
+        "+" => BinaryOperator::Plus,
+        "-" => BinaryOperator::Minus,
+        "*" => BinaryOperator::Multiply,
+        "/" => BinaryOperator::Divide,
+        "%" => BinaryOperator::Modulo,
+        "=" => BinaryOperator::Eq,
+        "<>" | "!=" => BinaryOperator::NotEq,
+        "<" => BinaryOperator::Lt,
+        "<=" => BinaryOperator::LtEq,
+        ">" => BinaryOperator::Gt,
+        ">=" => BinaryOperator::GtEq,
+        "||" => BinaryOperator::StringConcat,
+        "~" => BinaryOperator::PGRegexMatch,
+        "~*" => BinaryOperator::PGRegexIMatch,
+        "!~" => BinaryOperator::PGRegexNotMatch,
+        "!~*" => BinaryOperator::PGRegexNotIMatch,
+        "~~" => BinaryOperator::PGLikeMatch,
+        "~~*" => BinaryOperator::PGILikeMatch,
+        "!~~" => BinaryOperator::PGNotLikeMatch,
+        "!~~*" => BinaryOperator::PGNotILikeMatch,
+        "&" => BinaryOperator::BitwiseAnd,
+        "|" => BinaryOperator::BitwiseOr,
+        "<<" => BinaryOperator::PGBitwiseShiftLeft,
+        ">>" => BinaryOperator::PGBitwiseShiftRight,
+        "^" => BinaryOperator::BitwiseXor,
+        _ => return None,
+    })
+}
+
+/// Combine already planned operands with a sqlparser [`BinaryOperator`].
+fn binary_op_to_logical_expr(
+    op: &BinaryOperator,
+    left: Box<Expr>,
+    right: Box<Expr>,
+    schema: &DFSchema,
+) -> Result<Box<Expr>> {
+    let resolved = pg_custom_operator(op);
+    let op = resolved.as_ref().unwrap_or(op);
+
+    if let Some(PgLikeOperator {
+        negated,
+        case_insensitive,
+    }) = pg_like_operator(op)
+    {
+        let pattern_type = right.get_type(schema)?;
+        if pattern_type != DataType::Utf8 && pattern_type != DataType::Null {
+            return Err(DataFusionError::Plan(
+                "Invalid pattern in LIKE expression".to_string(),
+            ));
+        }
+        let like = Like::new(negated, left, right, None);
+        return Ok(Box::new(if case_insensitive {
+            Expr::ILike(like)
+        } else {
+            Expr::Like(like)
+        }));
+    }
+
+    Ok(Box::new(Expr::BinaryExpr {
+        left,
+        op: parse_sql_binary_operator(op)?,
+        right,
+    }))
+}
+
 /// Translate a sqlparser [`BinaryOperator`] into a DataFusion [`Operator`].
-///
-/// Shared by [`SqlToRel::parse_sql_binary_op`] and the iterative binary-operator
-/// evaluation in [`SqlToRel::sql_expr_to_logical_expr`] so both stay in sync.
 fn parse_sql_binary_operator(op: &BinaryOperator) -> Result<Operator> {
     match op {
         BinaryOperator::Gt => Ok(Operator::Gt),
@@ -6439,5 +6528,49 @@ mod tests {
         let sql = "SELECT id, state, age, COUNT(*) FROM person GROUP BY id, GROUPING SETS ((state), (state, age), (id, state))";
         let expected = "TBD";
         quick_test(sql, expected);
+    }
+
+    #[test]
+    fn pg_operator_syntax() {
+        let plan = |expr: &str| {
+            let sql = format!("SELECT id FROM person WHERE {}", expr);
+            format!("{:?}", logical_plan(&sql).unwrap())
+        };
+
+        for (op, like) in [
+            ("~~", "LIKE"),
+            ("~~*", "ILIKE"),
+            ("!~~", "NOT LIKE"),
+            ("!~~*", "NOT ILIKE"),
+        ] {
+            assert_eq!(
+                plan(&format!("first_name {} 'a%'", op)),
+                plan(&format!("first_name {} 'a%'", like))
+            );
+        }
+
+        let string_ops = ["~~", "~~*", "!~~", "!~~*", "~", "~*", "!~", "!~*"];
+        let int_ops = ["=", "<>", "<", "<=", ">", ">=", "&", "|", "<<", ">>"];
+        let exprs = string_ops
+            .map(|op| ("first_name", op, "'a%'", ""))
+            .into_iter()
+            .chain(int_ops.map(|op| ("age", op, "2", "")))
+            .chain(["+", "-", "*", "/", "%", "^"].map(|op| ("age", op, "2", " > 1")))
+            .chain([("first_name", "||", "'a'", " = 'b'")]);
+        for (left, op, right, tail) in exprs {
+            let expected = plan(&format!("({} {} {}){}", left, op, right, tail));
+            for schema in ["", "pg_catalog.", "PG_CATALOG.", "\"pg_catalog\"."] {
+                let sql =
+                    format!("({} OPERATOR({}{}) {}){}", left, schema, op, right, tail);
+                assert_eq!(plan(&sql), expected, "{}", sql);
+            }
+        }
+        assert_eq!(plan("age OPERATOR(pg_catalog.!=) 2"), plan("age <> 2"));
+
+        for expr in ["id OPERATOR(public.=) 1", "id OPERATOR(pg_catalog.->) 1"] {
+            let sql = format!("SELECT id FROM person WHERE {}", expr);
+            let err = logical_plan(&sql).expect_err(expr);
+            assert!(err.to_string().contains("Unsupported SQL binary operator"));
+        }
     }
 }
