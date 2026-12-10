@@ -680,3 +680,73 @@ async fn group_by_dictionary() {
     run_test_case::<UInt32Type>().await;
     run_test_case::<UInt64Type>().await;
 }
+
+#[tokio::test]
+async fn group_by_unary_plus_is_a_constant() {
+    let ctx = SessionContext::new();
+    let input = "(VALUES (10, 1), (20, 2)) AS t(x, y)";
+    for key in [
+        "+1",
+        "+(1)",
+        "1 + 0",
+        "CAST(1 AS INTEGER)",
+        "+(-(-1))",
+        "-(+(-1))",
+    ] {
+        let total = format!("SELECT SUM(y) FROM {input} GROUP BY {key}");
+        assert_eq!(execute(&ctx, &total).await, [["3"]], "{key}");
+        let ungrouped = format!("SELECT x, SUM(y) FROM {input} GROUP BY {key}");
+        let err = ctx.create_logical_plan(&ungrouped).unwrap_err();
+        assert!(
+            err.to_string().contains("could not be resolved"),
+            "{key}: {err}"
+        );
+    }
+    let sql = format!("SELECT x, SUM(y) FROM {input} GROUP BY 1, +(2) ORDER BY 1");
+    assert_eq!(execute(&ctx, &sql).await, [["10", "1"], ["20", "2"]]);
+    for key in [
+        "ROLLUP(+(1))",
+        "CUBE(+(1))",
+        "pg_catalog.rollup(+(1))",
+        "pg_catalog.cube(+(1))",
+    ] {
+        let sql = format!("SELECT x, SUM(y) FROM {input} GROUP BY {key}");
+        let err = ctx.create_logical_plan(&sql).unwrap_err();
+        assert!(
+            err.to_string().contains("could not be resolved"),
+            "{key}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn group_by_unary_double_minus_is_a_position() {
+    let ctx = SessionContext::new();
+    let input = "(VALUES (10, 1), (20, 2)) AS t(x, y)";
+    for key in ["-(-1)", "1", "(1)", "-(-(-(-1)))"] {
+        let sql = format!("SELECT x AS k, SUM(y) FROM {input} GROUP BY {key} ORDER BY k");
+        assert_eq!(
+            execute(&ctx, &sql).await,
+            [["10", "1"], ["20", "2"]],
+            "{key}"
+        );
+        let aggregate = format!("SELECT SUM(y) FROM {input} GROUP BY {key}");
+        let err = ctx.create_logical_plan(&aggregate).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Aggregations require unique expression names"),
+            "{key}: {err}"
+        );
+    }
+    let sql = format!("SELECT x, SUM(y) FROM {input} GROUP BY 1, -(-2)");
+    assert!(ctx.create_logical_plan(&sql).is_err());
+    for key in [
+        "ROLLUP(-(-1))",
+        "CUBE(-(-1))",
+        "pg_catalog.rollup(-(-1))",
+        "pg_catalog.cube(-(-1))",
+    ] {
+        let sql = format!("SELECT x, SUM(y) FROM {input} GROUP BY {key}");
+        ctx.create_logical_plan(&sql).unwrap();
+    }
+}
