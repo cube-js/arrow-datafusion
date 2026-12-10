@@ -1160,26 +1160,12 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         let group_by_exprs = group_by_sql_exprs
             .into_iter()
             .map(|e| {
-                let group_by_expr = plan_grouping_expr(e, |key| {
-                    // Lowering discards unary plus. Resolve positions while the SQL
-                    // still distinguishes an integer constant from an expression.
-                    if let Some(position) = group_by_position(&key) {
-                        if let Some(expr) =
-                            resolve_positions_to_exprs(&lit(position), &select_exprs)
-                        {
-                            return Ok(expr);
-                        }
-                    }
-                    let expr =
-                        self.sql_expr_to_logical_expr(key, &combined_schema, None)?;
-                    let expr = resolve_aliases_to_exprs(&expr, &alias_map)?;
-                    // Some dialects parse ROLLUP and CUBE as function calls.
-                    if matches!(expr, Expr::GroupingSet(_)) {
-                        return Ok(resolve_positions_to_exprs(&expr, &select_exprs)
-                            .unwrap_or(expr));
-                    }
-                    Ok(expr)
-                })?;
+                let group_by_expr = self.plan_group_by_key(
+                    e,
+                    &combined_schema,
+                    &select_exprs,
+                    &alias_map,
+                )?;
                 let group_by_expr = if self.table_columns_precedence_over_projection {
                     normalize_col(group_by_expr, &plan)?
                 } else {
@@ -1787,34 +1773,51 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         }
     }
 
+    fn plan_group_by_key(
+        &self,
+        key: SQLExpr,
+        schema: &DFSchema,
+        select_exprs: &[Expr],
+        aliases: &std::collections::HashMap<String, Expr>,
+    ) -> Result<Expr> {
+        let plan_key = |key| self.plan_group_by_key(key, schema, select_exprs, aliases);
+        let expr = match key {
+            SQLExpr::Nested(inner) => return plan_key(*inner),
+            key @ (SQLExpr::Rollup(_) | SQLExpr::Cube(_)) => {
+                return plan_grouping_expr(key, plan_key);
+            }
+            SQLExpr::Function(function) => {
+                let expr = self.sql_function_to_expr(function, schema, None, |arg| {
+                    plan_function_arg(arg, plan_key)
+                })?;
+                if matches!(*expr, Expr::GroupingSet(_)) {
+                    // Each member has already resolved its own aliases and positions.
+                    return Ok(*expr);
+                }
+                expr
+            }
+            key => {
+                if let Some(expr) = group_by_position(&key)
+                    .and_then(|n| resolve_positions_to_exprs(&lit(n), select_exprs))
+                {
+                    return Ok(expr);
+                }
+                self.sql_expr_to_logical_expr(key, schema, None)?
+            }
+        };
+        resolve_aliases_to_exprs(&expr, aliases)
+    }
+
     fn sql_fn_arg_to_logical_expr(
         &self,
         sql: FunctionArg,
         schema: &DFSchema,
         extended_schema: Option<&DFSchema>,
     ) -> Result<Expr> {
-        match sql {
-            FunctionArg::Named {
-                name: _,
-                arg: FunctionArgExpr::Expr(arg),
-                ..
-            } => self
-                .sql_expr_to_logical_expr(arg, schema, extended_schema)
-                .map(|b| *b),
-            FunctionArg::Named {
-                name: _,
-                arg: FunctionArgExpr::Wildcard,
-                ..
-            } => Ok(Expr::Wildcard),
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)) => self
-                .sql_expr_to_logical_expr(arg, schema, extended_schema)
-                .map(|b| *b),
-            FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => Ok(Expr::Wildcard),
-            _ => Err(DataFusionError::NotImplemented(format!(
-                "Unsupported qualified wildcard argument: {:?}",
-                sql
-            ))),
-        }
+        plan_function_arg(sql, |arg| {
+            self.sql_expr_to_logical_expr(arg, schema, extended_schema)
+                .map(|b| *b)
+        })
     }
 
     fn parse_sql_binary_any(
@@ -2356,7 +2359,9 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             }).map(Box::new),
 
             SQLExpr::Function(function) => {
-                self.sql_function_to_expr(function, schema, extended_schema)
+                self.sql_function_to_expr(function, schema, extended_schema, |arg| {
+                    self.sql_fn_arg_to_logical_expr(arg, schema, extended_schema)
+                })
             }
 
             SQLExpr::Nested(e) => self.sql_expr_to_logical_expr(*e, schema, extended_schema),
@@ -2777,6 +2782,7 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         function: sqlparser::ast::Function,
         schema: &DFSchema,
         extended_schema: Option<&DFSchema>,
+        plan_grouping_arg: impl Fn(FunctionArg) -> Result<Expr>,
     ) -> Result<Box<Expr>> {
         let name = if function.name.0.len() > 1 {
             // Postgres allows catalog functions to be called with an explicit schema
@@ -2837,12 +2843,17 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         }
 
         // first, check SQL reserved words
-        if name == "rollup" {
-            let args = self.function_args_to_expr(arg_list, schema, extended_schema)?;
-            return Ok(Box::new(Expr::GroupingSet(GroupingSet::Rollup(args))));
-        } else if name == "cube" {
-            let args = self.function_args_to_expr(arg_list, schema, extended_schema)?;
-            return Ok(Box::new(Expr::GroupingSet(GroupingSet::Cube(args))));
+        if name == "rollup" || name == "cube" {
+            let args = arg_list
+                .into_iter()
+                .map(plan_grouping_arg)
+                .collect::<Result<_>>()?;
+            let set = if name == "rollup" {
+                GroupingSet::Rollup(args)
+            } else {
+                GroupingSet::Cube(args)
+            };
+            return Ok(Box::new(Expr::GroupingSet(set)));
         }
 
         // next, scalar built-in
@@ -3615,6 +3626,28 @@ fn group_by_position(expr: &SQLExpr) -> Option<i64> {
             ..
         }) => n.parse().ok(),
         _ => None,
+    }
+}
+
+fn plan_function_arg(
+    arg: FunctionArg,
+    plan_expr: impl FnOnce(SQLExpr) -> Result<Expr>,
+) -> Result<Expr> {
+    match arg {
+        FunctionArg::Named {
+            arg: FunctionArgExpr::Expr(expr),
+            ..
+        }
+        | FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => plan_expr(expr),
+        FunctionArg::Named {
+            arg: FunctionArgExpr::Wildcard,
+            ..
+        }
+        | FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => Ok(Expr::Wildcard),
+        _ => Err(DataFusionError::NotImplemented(format!(
+            "Unsupported qualified wildcard argument: {:?}",
+            arg
+        ))),
     }
 }
 

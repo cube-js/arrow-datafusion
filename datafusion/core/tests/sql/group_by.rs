@@ -704,7 +704,12 @@ async fn group_by_unary_plus_is_a_constant() {
     }
     let sql = format!("SELECT x, SUM(y) FROM {input} GROUP BY 1, +(2) ORDER BY 1");
     assert_eq!(execute(&ctx, &sql).await, [["10", "1"], ["20", "2"]]);
-    for key in ["ROLLUP(+(1))", "CUBE(+(1))"] {
+    for key in [
+        "ROLLUP(+(1))",
+        "CUBE(+(1))",
+        "pg_catalog.rollup(+(1))",
+        "pg_catalog.cube(+(1))",
+    ] {
         let sql = format!("SELECT x, SUM(y) FROM {input} GROUP BY {key}");
         let err = ctx.create_logical_plan(&sql).unwrap_err();
         assert!(
@@ -735,7 +740,12 @@ async fn group_by_unary_double_minus_is_a_position() {
     }
     let sql = format!("SELECT x, SUM(y) FROM {input} GROUP BY 1, -(-2)");
     assert!(ctx.create_logical_plan(&sql).is_err());
-    for key in ["ROLLUP(-(-1))", "CUBE(-(-1))"] {
+    for key in [
+        "ROLLUP(-(-1))",
+        "CUBE(-(-1))",
+        "pg_catalog.rollup(-(-1))",
+        "pg_catalog.cube(-(-1))",
+    ] {
         let sql = format!("SELECT x, SUM(y) FROM {input} GROUP BY {key}");
         ctx.create_logical_plan(&sql).unwrap();
     }
