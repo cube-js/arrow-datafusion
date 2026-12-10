@@ -1160,12 +1160,26 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         let group_by_exprs = group_by_sql_exprs
             .into_iter()
             .map(|e| {
-                let group_by_expr =
-                    *self.sql_expr_to_logical_expr(e, &combined_schema, None)?;
-                let group_by_expr = resolve_aliases_to_exprs(&group_by_expr, &alias_map)?;
-                let group_by_expr =
-                    resolve_positions_to_exprs(&group_by_expr, &select_exprs)
-                        .unwrap_or(group_by_expr);
+                let group_by_expr = plan_grouping_expr(e, |key| {
+                    // Lowering discards unary plus. Resolve positions while the SQL
+                    // still distinguishes an integer constant from an expression.
+                    if let Some(position) = group_by_position(&key) {
+                        if let Some(expr) =
+                            resolve_positions_to_exprs(&lit(position), &select_exprs)
+                        {
+                            return Ok(expr);
+                        }
+                    }
+                    let expr =
+                        self.sql_expr_to_logical_expr(key, &combined_schema, None)?;
+                    let expr = resolve_aliases_to_exprs(&expr, &alias_map)?;
+                    // Some dialects parse ROLLUP and CUBE as function calls.
+                    if matches!(expr, Expr::GroupingSet(_)) {
+                        return Ok(resolve_positions_to_exprs(&expr, &select_exprs)
+                            .unwrap_or(expr));
+                    }
+                    Ok(expr)
+                })?;
                 let group_by_expr = if self.table_columns_precedence_over_projection {
                     normalize_col(group_by_expr, &plan)?
                 } else {
@@ -1936,52 +1950,6 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         LogicalPlanBuilder::values(values)?.build()
     }
 
-    pub(super) fn sql_rollup_to_expr(
-        &self,
-        exprs: Vec<Vec<SQLExpr>>,
-        schema: &DFSchema,
-        extended_schema: Option<&DFSchema>,
-    ) -> Result<Box<Expr>> {
-        let args: Result<Vec<_>> = exprs
-            .into_iter()
-            .map(|v| {
-                if v.len() != 1 {
-                    Err(DataFusionError::NotImplemented(
-                        "Tuple expressions are not supported for Rollup expressions"
-                            .to_string(),
-                    ))
-                } else {
-                    self.sql_expr_to_logical_expr(v[0].clone(), schema, extended_schema)
-                        .map(|b| *b)
-                }
-            })
-            .collect();
-        Ok(Box::new(Expr::GroupingSet(GroupingSet::Rollup(args?))))
-    }
-
-    pub(super) fn sql_cube_to_expr(
-        &self,
-        exprs: Vec<Vec<SQLExpr>>,
-        schema: &DFSchema,
-        extended_schema: Option<&DFSchema>,
-    ) -> Result<Box<Expr>> {
-        let args: Result<Vec<_>> = exprs
-            .into_iter()
-            .map(|v| {
-                if v.len() != 1 {
-                    Err(DataFusionError::NotImplemented(
-                        "Tuple expressions are not supported for Cube expressions"
-                            .to_string(),
-                    ))
-                } else {
-                    self.sql_expr_to_logical_expr(v[0].clone(), schema, extended_schema)
-                        .map(|b| *b)
-                }
-            })
-            .collect();
-        Ok(Box::new(Expr::GroupingSet(GroupingSet::Cube(args?))))
-    }
-
     // Extended schema is used to look for columns down the plan
     // to avoid picking up columns from outer query context
     /// Generate a logical expression from a SQL expression.
@@ -2383,12 +2351,9 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             SQLExpr::Trim { expr, trim_where, trim_what, .. } => {
                 self.sql_trim_to_expr(expr, trim_where, trim_what, schema, extended_schema)
             }
-            SQLExpr::Rollup(exprs) => {
-                self.sql_rollup_to_expr(exprs, schema, extended_schema)
-            }
-            SQLExpr::Cube(exprs) => {
-                self.sql_cube_to_expr(exprs, schema, extended_schema)
-            }
+            e @ (SQLExpr::Rollup(_) | SQLExpr::Cube(_)) => plan_grouping_expr(e, |key| {
+                self.sql_expr_to_logical_expr(key, schema, extended_schema).map(|e| *e)
+            }).map(Box::new),
 
             SQLExpr::Function(function) => {
                 self.sql_function_to_expr(function, schema, extended_schema)
@@ -3633,6 +3598,51 @@ fn exact_number_info_to_precision_scale(
         ExactNumberInfo::None => (None, None),
         ExactNumberInfo::Precision(p) => (Some(*p), None),
         ExactNumberInfo::PrecisionAndScale(p, s) => (Some(*p), Some(*s as u64)),
+    }
+}
+
+/// PostgreSQL folds parentheses and unary minus into a signed integer constant
+/// when interpreting GROUP BY positions. Unary plus remains an operator.
+fn group_by_position(expr: &SQLExpr) -> Option<i64> {
+    match expr {
+        SQLExpr::Nested(inner) => group_by_position(inner),
+        SQLExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => group_by_position(expr)?.checked_neg(),
+        SQLExpr::Value(ValueWithSpan {
+            value: Value::Number(n, _),
+            ..
+        }) => n.parse().ok(),
+        _ => None,
+    }
+}
+
+fn plan_grouping_expr(
+    expr: SQLExpr,
+    plan_key: impl Fn(SQLExpr) -> Result<Expr>,
+) -> Result<Expr> {
+    let members = |groups: Vec<Vec<SQLExpr>>, name: &str| -> Result<Vec<Expr>> {
+        groups
+            .into_iter()
+            .map(|group| {
+                let [key]: [SQLExpr; 1] = group.try_into().map_err(|_| {
+                    DataFusionError::NotImplemented(format!(
+                        "Tuple expressions are not supported for {name} expressions"
+                    ))
+                })?;
+                plan_key(key)
+            })
+            .collect()
+    };
+    match expr {
+        SQLExpr::Rollup(groups) => Ok(Expr::GroupingSet(GroupingSet::Rollup(members(
+            groups, "Rollup",
+        )?))),
+        SQLExpr::Cube(groups) => Ok(Expr::GroupingSet(GroupingSet::Cube(members(
+            groups, "Cube",
+        )?))),
+        key => plan_key(key),
     }
 }
 
