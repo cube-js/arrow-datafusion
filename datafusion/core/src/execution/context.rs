@@ -2317,6 +2317,37 @@ mod tests {
         Ok(())
     }
 
+    /// A lateral join changes the number of rows, so aggregates over it can't be
+    /// answered from the statistics of its input
+    #[tokio::test]
+    async fn lateral_join_aggregate() -> Result<()> {
+        let ctx = lateral_context();
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 3, 0])) as ArrayRef],
+        )?;
+        ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![batch]])?))?;
+
+        let sql = "SELECT count(*) AS c, max(s.n) AS m FROM t \
+            JOIN LATERAL integer_series(1, t.a) AS s(n) ON true";
+        let expected = [
+            "+---+---+",
+            "| c | m |",
+            "+---+---+",
+            "| 4 | 3 |",
+            "+---+---+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, sql).await?);
+
+        let sql = "SELECT count(*) AS c FROM t \
+            JOIN LATERAL integer_series(1, t.a) AS s(n) ON true";
+        let expected = ["+---+", "| c |", "+---+", "| 4 |", "+---+"];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, sql).await?);
+
+        Ok(())
+    }
+
     /// The outer row comes from a join where both sides have a column `a`
     #[tokio::test]
     async fn lateral_join_outer_column_by_qualified_name() -> Result<()> {
@@ -2342,7 +2373,7 @@ mod tests {
         let ctx = lateral_context();
 
         let sql = format!(
-            "SELECT * FROM {} JOIN LATERAL integer_series(1, t.a) AS t(a) ON true",
+            "SELECT * FROM {} JOIN LATERAL integer_series(1, t.a) AS t(x) ON true",
             LATERAL_INPUT
         );
         let err = plan_and_collect(&ctx, &sql).await.unwrap_err();

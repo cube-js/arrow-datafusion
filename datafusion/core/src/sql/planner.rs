@@ -626,19 +626,17 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             with_ordinality,
             alias,
         )?;
-        for field in plan.schema().fields() {
-            if let Some(qualifier) = field.qualifier() {
-                if left
-                    .schema()
-                    .field_with_qualified_name(qualifier, field.name())
-                    .is_ok()
-                {
-                    return Err(DataFusionError::Plan(format!(
-                        "Table name \"{}\" specified more than once",
-                        qualifier
-                    )));
-                }
-            }
+        let relation = plan.schema().field(0).qualifier().cloned();
+        if left
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| field.qualifier() == relation.as_ref())
+        {
+            return Err(DataFusionError::Plan(format!(
+                "Table name \"{}\" specified more than once",
+                relation.unwrap_or_default()
+            )));
         }
         match constraint {
             JoinConstraint::On(sql_expr) => {
@@ -665,6 +663,28 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
     /// Plans the table function of a `LATERAL` join. Its columns are named as in
     /// PostgreSQL: after the alias (or the function when there is none), then
     /// `ordinality`, unless the alias lists column names.
+    /// Plans a table function in `FROM`: a single call over one empty row. Returns the
+    /// plan and the expressions of its columns.
+    fn plan_table_udf(
+        &self,
+        fun: Arc<TableUDF>,
+        args: Vec<FunctionArg>,
+    ) -> Result<(LogicalPlan, Vec<Expr>)> {
+        let udtf = Expr::TableUDF {
+            fun,
+            args: self.function_args_to_expr(args, &DFSchema::empty(), None)?,
+        };
+        let plan = table_udfs(
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: true,
+                schema: Arc::new(DFSchema::empty()),
+            }),
+            vec![udtf.clone()],
+        )?;
+        let exprs = rewrite_udtfs_to_columns(vec![udtf], (**plan.schema()).clone());
+        Ok((plan, exprs))
+    }
+
     fn plan_lateral_table_function(
         &self,
         name: &ObjectName,
@@ -679,18 +699,7 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             .ok_or_else(|| {
                 DataFusionError::Plan(format!("Table function '{}' not found", fun_name))
             })?;
-        let udtf = Expr::TableUDF {
-            fun,
-            args: self.function_args_to_expr(args, &DFSchema::empty(), None)?,
-        };
-        let mut plan = table_udfs(
-            LogicalPlan::EmptyRelation(EmptyRelation {
-                produce_one_row: true,
-                schema: Arc::new(DFSchema::empty()),
-            }),
-            vec![udtf.clone()],
-        )?;
-        let mut exprs = rewrite_udtfs_to_columns(vec![udtf], (**plan.schema()).clone());
+        let (mut plan, mut exprs) = self.plan_table_udf(fun, args)?;
 
         let relation = match &alias {
             Some(alias) => normalize_ident(alias.name.clone()),
@@ -940,30 +949,12 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                         let table_udf =
                             self.schema_provider.get_table_function_meta(&table_name);
                         if let Some(table_udf) = table_udf {
-                            let udtf = Expr::TableUDF {
-                                fun: table_udf,
-                                args: self
-                                    .function_args_to_expr(args, &DFSchema::empty(), None)
-                                    .unwrap(),
-                            };
-
-                            let udtf_plan = table_udfs(
-                                LogicalPlan::EmptyRelation(EmptyRelation {
-                                    produce_one_row: true,
-                                    schema: Arc::new(DFSchema::empty()),
-                                }),
-                                vec![udtf.clone()],
-                            )
-                            .unwrap();
+                            let (udtf_plan, mut select_exprs) =
+                                self.plan_table_udf(table_udf, args)?;
 
                             if alias.is_none() {
                                 return Ok(udtf_plan);
                             }
-
-                            let mut select_exprs = rewrite_udtfs_to_columns(
-                                vec![udtf],
-                                udtf_plan.schema().clone().as_ref().to_owned(),
-                            );
 
                             let alias = alias.unwrap();
 
@@ -2310,7 +2301,7 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                         }
                     }
 
-                    if let Some(f) = self.context.outer_query_context_schema.iter().find_map(|s| s.field_with_unqualified_name(&id.value).ok()) {
+                    if let Some(f) = self.context.outer_query_context_schema.iter().rev().find_map(|s| s.field_with_unqualified_name(&id.value).ok()) {
                         return Ok(Box::new(Expr::OuterColumn(f.data_type().clone(), Column {
                             relation: None,
                             name: id.value,
@@ -2747,6 +2738,8 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                         .context
                         .outer_query_context_schema
                         .iter()
+                        // the innermost query first, as the physical planner reads it
+                        .rev()
                         .find_map(|s| s.field_with_qualified_name(&relation, &name).ok())
                     {
                         // Access to an outer column from a subquery

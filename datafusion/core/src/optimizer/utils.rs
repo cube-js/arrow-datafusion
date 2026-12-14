@@ -57,6 +57,7 @@ pub fn exprlist_to_columns(expr: &[Expr], accum: &mut HashSet<Column>) -> Result
 /// referenced in the expression
 struct ColumnNameVisitor<'a> {
     accum: &'a mut HashSet<Column>,
+    include_outer: bool,
 }
 
 impl ExpressionVisitor for ColumnNameVisitor<'_> {
@@ -66,7 +67,9 @@ impl ExpressionVisitor for ColumnNameVisitor<'_> {
                 self.accum.insert(qc.clone());
             }
             Expr::OuterColumn(_, qc) => {
-                self.accum.insert(qc.clone());
+                if self.include_outer {
+                    self.accum.insert(qc.clone());
+                }
             }
             Expr::ScalarVariable(_, var_names) => {
                 self.accum.insert(Column::from_name(var_names.join(".")));
@@ -107,7 +110,20 @@ impl ExpressionVisitor for ColumnNameVisitor<'_> {
 /// Recursively walk an expression tree, collecting the unique set of columns
 /// referenced in the expression
 pub fn expr_to_columns(expr: &Expr, accum: &mut HashSet<Column>) -> Result<()> {
-    expr.accept(ColumnNameVisitor { accum })?;
+    expr.accept(ColumnNameVisitor {
+        accum,
+        include_outer: true,
+    })?;
+    Ok(())
+}
+
+/// Like [expr_to_columns], but skips the outer columns of a correlated sub query:
+/// they are values of the outer row, not columns of any plan below
+pub fn expr_to_local_columns(expr: &Expr, accum: &mut HashSet<Column>) -> Result<()> {
+    expr.accept(ColumnNameVisitor {
+        accum,
+        include_outer: false,
+    })?;
     Ok(())
 }
 

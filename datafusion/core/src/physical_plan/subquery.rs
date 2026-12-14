@@ -83,7 +83,7 @@ impl SubqueryExec {
     ) -> Result<Self> {
         let input_schema = input.schema();
 
-        if types.iter().any(|t| Subquery::is_lateral(*t)) && subqueries.len() != 1 {
+        if types.iter().any(|t| t.is_lateral()) && subqueries.len() != 1 {
             return Err(DataFusionError::Internal(format!(
                 "A lateral sub query must be the only sub query of its node, but got {}",
                 subqueries.len()
@@ -92,13 +92,14 @@ impl SubqueryExec {
 
         let mut total_fields: Vec<FieldRef> =
             input_schema.fields().iter().cloned().collect();
-        let mut expected_fields = input_schema.fields().len();
         for (q, t) in subqueries.iter().zip(types.iter()) {
-            expected_fields += if Subquery::is_lateral(*t) {
-                q.schema().fields().len()
-            } else {
-                1
-            };
+            // other sub queries yield one value per outer row
+            if !t.is_lateral() && q.schema().fields().len() != 1 {
+                return Err(DataFusionError::Plan(format!(
+                    "Sub query should have only one column but got {}",
+                    q.schema().fields().len()
+                )));
+            }
             total_fields.extend(q.schema().fields().iter().map(|f| {
                 let field = Subquery::transform_field(f, *t);
                 // a scalar subquery yields NULL when it returns no rows, and
@@ -112,10 +113,6 @@ impl SubqueryExec {
         }
 
         let merged_schema = Schema::new_with_metadata(total_fields, HashMap::new());
-
-        if merged_schema.fields().len() != expected_fields {
-            return Err(DataFusionError::Plan("One or more correlated sub queries use same column names which is not supported".to_string()));
-        }
 
         Ok(Self {
             input,
@@ -210,18 +207,18 @@ impl ExecutionPlan for SubqueryExec {
                 // they run; hold the lock so concurrent partitions don't move it.
                 let _cursor_guard = cursor_lock.lock().await;
                 cursor.set_batch(Arc::new(batch.clone()))?;
-                if let [subquery_type] = types.as_slice() {
-                    if Subquery::is_lateral(*subquery_type) {
-                        return join_lateral(
-                            &batch,
-                            &subqueries[0],
-                            matches!(subquery_type, SubqueryType::LeftLateral),
-                            &cursor,
-                            context,
-                            schema,
-                        )
-                        .await;
-                    }
+                if let [subquery_type @ (SubqueryType::Lateral
+                | SubqueryType::LeftLateral)] = types.as_slice()
+                {
+                    return join_lateral(
+                        &batch,
+                        &subqueries[0],
+                        *subquery_type == SubqueryType::LeftLateral,
+                        &cursor,
+                        context,
+                        schema,
+                    )
+                    .await;
                 }
                 let mut subquery_arrays = vec![Vec::new(); subqueries.len()];
                 for i in 0..batch.num_rows() {
@@ -264,8 +261,15 @@ impl ExecutionPlan for SubqueryExec {
     }
 
     fn statistics(&self) -> Statistics {
-        // TODO
-        self.input.statistics()
+        // A lateral sub query changes the number of rows
+        if self.types.iter().any(|t| t.is_lateral()) {
+            return Statistics::default();
+        }
+        // Sub query columns have no statistics, so the input's would be misaligned
+        Statistics {
+            column_statistics: None,
+            ..self.input.statistics()
+        }
     }
 }
 
@@ -280,6 +284,12 @@ async fn join_lateral(
     context: Arc<TaskContext>,
     schema: SchemaRef,
 ) -> ArrowResult<RecordBatch> {
+    if subquery.output_partitioning().partition_count() != 1 {
+        return Err(ArrowError::ComputeError(format!(
+            "Sub query should have only one partition but got {}",
+            subquery.output_partitioning().partition_count()
+        )));
+    }
     let subquery_schema = subquery.schema();
     let mut outer_indices: Vec<u32> = Vec::new();
     let mut subquery_columns: Vec<Vec<ArrayRef>> =

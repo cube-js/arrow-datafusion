@@ -81,33 +81,33 @@ impl OuterQueryCursor {
     }
 
     pub fn field_value_at(&self, index: usize) -> Result<ScalarValue> {
-        let guard = self
-            .record_batch_and_pos
-            .read()
-            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-        let (batch, pos) = guard.as_ref().ok_or_else(|| {
-            DataFusionError::Execution(format!(
-                "Trying to get column {} on uninitialized OuterQueryCursor",
-                index
-            ))
-        })?;
-        ScalarValue::try_from_array(batch.column(index), *pos)
+        self.with_current_row(|batch, pos| {
+            ScalarValue::try_from_array(batch.column(index), pos)
+        })
     }
 
     pub fn field_value(&self, name: &str) -> Result<ScalarValue> {
+        self.with_current_row(|batch, pos| {
+            let col_index = batch.schema().index_of(name)?;
+            ScalarValue::try_from_array(batch.column(col_index), pos)
+        })
+    }
+
+    fn with_current_row<T>(
+        &self,
+        f: impl FnOnce(&RecordBatch, usize) -> Result<T>,
+    ) -> Result<T> {
         let guard = self
             .record_batch_and_pos
             .read()
             .map_err(|e| DataFusionError::Execution(e.to_string()))?;
         let (batch, pos) = guard.as_ref().ok_or_else(|| {
-            DataFusionError::Execution(format!(
-                "Trying to get '{}' column on uninitialized OuterQueryCursor",
-                name
-            ))
+            DataFusionError::Execution(
+                "Trying to read a column of an uninitialized OuterQueryCursor"
+                    .to_string(),
+            )
         })?;
-
-        let col_index = batch.schema().index_of(name)?;
-        ScalarValue::try_from_array(batch.column(col_index), *pos)
+        f(batch, *pos)
     }
 
     pub fn schema(&self) -> SchemaRef {

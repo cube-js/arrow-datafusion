@@ -19,7 +19,7 @@ use crate::logical_plan::plan::{Aggregate, Filter, Join, Projection, Union};
 use crate::logical_plan::{
     and, col, replace_col, Column, CrossJoin, JoinType, Limit, LogicalPlan, TableScan,
 };
-use crate::logical_plan::{DFSchema, Expr, ExprVisitable, ExpressionVisitor, Recursion};
+use crate::logical_plan::{DFSchema, Expr};
 use crate::optimizer::optimizer::OptimizerConfig;
 use crate::optimizer::{optimizer::OptimizerRule, utils};
 use crate::{error::Result, logical_plan::Operator};
@@ -157,33 +157,10 @@ fn issue_filters(
     push_down(&state, &plan)
 }
 
-/// Collects the columns `predicate` reads from the plan it filters. An outer column
-/// of a correlated sub query is a value of the outer row, not a column of any node
-/// below, so it doesn't decide where the predicate goes: a predicate over outer
-/// columns only stays where it is, like one over literals.
+/// Outer columns of a correlated sub query don't decide where a predicate goes: a
+/// predicate over outer columns only stays where it is, like one over literals.
 fn predicate_columns(predicate: &Expr, columns: &mut HashSet<Column>) -> Result<()> {
-    struct LocalColumns<'a> {
-        columns: &'a mut HashSet<Column>,
-    }
-
-    impl ExpressionVisitor for LocalColumns<'_> {
-        fn pre_visit(self, expr: &Expr) -> Result<Recursion<Self>> {
-            match expr {
-                Expr::Column(column) => {
-                    self.columns.insert(column.clone());
-                }
-                // as in `utils::expr_to_columns`
-                Expr::ScalarVariable(_, var_names) => {
-                    self.columns.insert(Column::from_name(var_names.join(".")));
-                }
-                _ => {}
-            }
-            Ok(Recursion::Continue(self))
-        }
-    }
-
-    predicate.accept(LocalColumns { columns })?;
-    Ok(())
+    utils::expr_to_local_columns(predicate, columns)
 }
 
 /// converts "A AND B AND C" => [A, B, C]

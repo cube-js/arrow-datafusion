@@ -295,6 +295,14 @@ pub enum SubqueryType {
     // [NOT] IN(...) is not defined as it is implicitly evaluated as ANY = (...) / ALL <> (...)   // This will be extended with `AnyAll` type.
 }
 
+impl SubqueryType {
+    /// Whether the sub query is joined laterally: it returns any number of rows
+    /// and all of its columns, rather than one value per outer row
+    pub fn is_lateral(self) -> bool {
+        matches!(self, SubqueryType::Lateral | SubqueryType::LeftLateral)
+    }
+}
+
 impl Display for SubqueryType {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let subquery_type = match self {
@@ -323,12 +331,6 @@ impl Subquery {
                 schema
             },
         )
-    }
-
-    /// Whether the sub query is joined laterally: it returns any number of rows
-    /// and all of its columns, rather than one value per outer row
-    pub fn is_lateral(typ: SubqueryType) -> bool {
-        matches!(typ, SubqueryType::Lateral | SubqueryType::LeftLateral)
     }
 
     /// Transform DataFusion schema according to subquery type
