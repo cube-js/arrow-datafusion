@@ -33,6 +33,8 @@ use datafusion_expr::ColumnarValue;
 #[derive(Debug, Clone)]
 pub struct OuterColumn {
     name: String,
+    /// Index in the outer rows, when the column was found by its qualified name
+    index: Option<usize>,
     outer_query_cursor: Arc<OuterQueryCursor>,
 }
 
@@ -41,7 +43,34 @@ impl OuterColumn {
     pub fn new(name: &str, outer_query_cursor: Arc<OuterQueryCursor>) -> Self {
         Self {
             name: name.to_owned(),
+            index: None,
             outer_query_cursor,
+        }
+    }
+
+    /// Create a column expression that reads the outer row at `index`
+    pub fn new_with_index(
+        name: &str,
+        index: usize,
+        outer_query_cursor: Arc<OuterQueryCursor>,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            index: Some(index),
+            outer_query_cursor,
+        }
+    }
+
+    fn field(&self) -> Result<arrow::datatypes::Field> {
+        match (self.index, self.outer_query_cursor.input_schema()) {
+            (Some(index), Some(input_schema)) => {
+                Ok(input_schema.field(index).field().clone())
+            }
+            _ => Ok(self
+                .outer_query_cursor
+                .schema()
+                .field_with_name(self.name.as_str())?
+                .clone()),
         }
     }
 }
@@ -60,27 +89,19 @@ impl PhysicalExpr for OuterColumn {
 
     /// Get the data type of this expression, given the schema of the input
     fn data_type(&self, _: &Schema) -> Result<DataType> {
-        Ok(self
-            .outer_query_cursor
-            .schema()
-            .field_with_name(self.name.as_str())?
-            .data_type()
-            .clone())
+        Ok(self.field()?.data_type().clone())
     }
 
     /// Decide whehter this expression is nullable, given the schema of the input
     fn nullable(&self, _: &Schema) -> Result<bool> {
-        Ok(self
-            .outer_query_cursor
-            .schema()
-            .field_with_name(self.name.as_str())?
-            .is_nullable())
+        Ok(self.field()?.is_nullable())
     }
 
     /// Evaluate the expression
     fn evaluate(&self, _: &RecordBatch) -> Result<ColumnarValue> {
-        Ok(ColumnarValue::Scalar(
-            self.outer_query_cursor.field_value(self.name.as_str())?,
-        ))
+        Ok(ColumnarValue::Scalar(match self.index {
+            Some(index) => self.outer_query_cursor.field_value_at(index)?,
+            None => self.outer_query_cursor.field_value(self.name.as_str())?,
+        }))
     }
 }

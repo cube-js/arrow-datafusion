@@ -19,7 +19,7 @@ use crate::logical_plan::plan::{Aggregate, Filter, Join, Projection, Union};
 use crate::logical_plan::{
     and, col, replace_col, Column, CrossJoin, JoinType, Limit, LogicalPlan, TableScan,
 };
-use crate::logical_plan::{DFSchema, Expr};
+use crate::logical_plan::{DFSchema, Expr, ExprVisitable, ExpressionVisitor, Recursion};
 use crate::optimizer::optimizer::OptimizerConfig;
 use crate::optimizer::{optimizer::OptimizerRule, utils};
 use crate::{error::Result, logical_plan::Operator};
@@ -155,6 +155,35 @@ fn issue_filters(
 
     // continue optimization over all input nodes by cloning the current state (i.e. each node is independent)
     push_down(&state, &plan)
+}
+
+/// Collects the columns `predicate` reads from the plan it filters. An outer column
+/// of a correlated sub query is a value of the outer row, not a column of any node
+/// below, so it doesn't decide where the predicate goes: a predicate over outer
+/// columns only stays where it is, like one over literals.
+fn predicate_columns(predicate: &Expr, columns: &mut HashSet<Column>) -> Result<()> {
+    struct LocalColumns<'a> {
+        columns: &'a mut HashSet<Column>,
+    }
+
+    impl ExpressionVisitor for LocalColumns<'_> {
+        fn pre_visit(self, expr: &Expr) -> Result<Recursion<Self>> {
+            match expr {
+                Expr::Column(column) => {
+                    self.columns.insert(column.clone());
+                }
+                // as in `utils::expr_to_columns`
+                Expr::ScalarVariable(_, var_names) => {
+                    self.columns.insert(Column::from_name(var_names.join(".")));
+                }
+                _ => {}
+            }
+            Ok(Recursion::Continue(self))
+        }
+    }
+
+    predicate.accept(LocalColumns { columns })?;
+    Ok(())
 }
 
 /// converts "A AND B AND C" => [A, B, C]
@@ -313,7 +342,7 @@ fn optimize(plan: &LogicalPlan, mut state: State) -> Result<LogicalPlan> {
                 .into_iter()
                 .try_for_each::<_, Result<()>>(|predicate| {
                     let mut columns: HashSet<Column> = HashSet::new();
-                    utils::expr_to_columns(predicate, &mut columns)?;
+                    predicate_columns(predicate, &mut columns)?;
                     if columns.is_empty() {
                         no_col_predicates.push(predicate)
                     } else {
@@ -361,7 +390,7 @@ fn optimize(plan: &LogicalPlan, mut state: State) -> Result<LogicalPlan> {
                 *predicate = rewrite(predicate, &projection)?;
 
                 columns.clear();
-                utils::expr_to_columns(predicate, columns)?;
+                predicate_columns(predicate, columns)?;
             }
 
             // Predicates that no longer reference any column after the rewrite
@@ -430,7 +459,7 @@ fn optimize(plan: &LogicalPlan, mut state: State) -> Result<LogicalPlan> {
                     *predicate = rewrite(predicate, &projection)?;
 
                     columns.clear();
-                    utils::expr_to_columns(predicate, columns)?;
+                    predicate_columns(predicate, columns)?;
                 }
             }
 

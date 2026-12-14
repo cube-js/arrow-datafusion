@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::Result;
-use crate::{DataFusionError, ScalarValue};
+use crate::{DFSchemaRef, DataFusionError, ScalarValue};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use std::fmt::{Debug, Formatter};
@@ -24,6 +24,8 @@ use std::sync::Arc;
 
 pub struct OuterQueryCursor {
     schema: SchemaRef,
+    /// Schema of the outer rows, with qualifiers, to find an outer column by index
+    input_schema: Option<DFSchemaRef>,
     record_batch_and_pos: std::sync::RwLock<Option<(Arc<RecordBatch>, usize)>>,
 }
 
@@ -37,8 +39,20 @@ impl OuterQueryCursor {
     pub fn new(schema: SchemaRef) -> Self {
         Self {
             schema,
+            input_schema: None,
             record_batch_and_pos: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Sets the schema of the outer rows, so that an outer column can be found by
+    /// its qualified name rather than by its name alone
+    pub fn with_input_schema(mut self, input_schema: DFSchemaRef) -> Self {
+        self.input_schema = Some(input_schema);
+        self
+    }
+
+    pub fn input_schema(&self) -> Option<&DFSchemaRef> {
+        self.input_schema.as_ref()
     }
 
     pub fn set_batch(&self, record_batch: Arc<RecordBatch>) -> Result<()> {
@@ -64,6 +78,20 @@ impl OuterQueryCursor {
                 "Trying to set position on uninitialized OuterQueryCursor".to_string(),
             ))
         }
+    }
+
+    pub fn field_value_at(&self, index: usize) -> Result<ScalarValue> {
+        let guard = self
+            .record_batch_and_pos
+            .read()
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        let (batch, pos) = guard.as_ref().ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Trying to get column {} on uninitialized OuterQueryCursor",
+                index
+            ))
+        })?;
+        ScalarValue::try_from_array(batch.column(index), *pos)
     }
 
     pub fn field_value(&self, name: &str) -> Result<ScalarValue> {

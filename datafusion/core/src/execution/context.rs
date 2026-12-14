@@ -2130,6 +2130,243 @@ mod tests {
         Ok(())
     }
 
+    fn lateral_context() -> SessionContext {
+        let mut ctx = SessionContext::new();
+        ctx.register_udtf(create_udtf(
+            "integer_series",
+            vec![DataType::Int64, DataType::Int64],
+            Arc::new(DataType::Int64),
+            Volatility::Immutable,
+            integer_udtf(),
+        ));
+        ctx
+    }
+
+    const LATERAL_INPUT: &str =
+        "(SELECT 1 a UNION ALL SELECT 3 a UNION ALL SELECT 0 a) t";
+
+    #[tokio::test]
+    async fn lateral_join_table_function() -> Result<()> {
+        let ctx = lateral_context();
+
+        let sql = format!(
+            "SELECT t.a, s.n FROM {} JOIN LATERAL integer_series(1, t.a) AS s(n) ON true ORDER BY t.a, s.n",
+            LATERAL_INPUT
+        );
+        let expected = [
+            "+---+---+",
+            "| a | n |",
+            "+---+---+",
+            "| 1 | 1 |",
+            "| 3 | 1 |",
+            "| 3 | 2 |",
+            "| 3 | 3 |",
+            "+---+---+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, &sql).await?);
+
+        // LEFT keeps the row for which the function returns nothing
+        let sql = format!(
+            "SELECT t.a, s.n FROM {} LEFT JOIN LATERAL integer_series(1, t.a) AS s(n) ON true ORDER BY t.a, s.n",
+            LATERAL_INPUT
+        );
+        let expected = [
+            "+---+---+",
+            "| a | n |",
+            "+---+---+",
+            "| 0 |   |",
+            "| 1 | 1 |",
+            "| 3 | 1 |",
+            "| 3 | 2 |",
+            "| 3 | 3 |",
+            "+---+---+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, &sql).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lateral_join_on_condition() -> Result<()> {
+        let ctx = lateral_context();
+
+        // The ON condition filters the function rows of each outer row: LEFT keeps
+        // an outer row with NULLs when none matches, INNER drops it
+        let sql = format!(
+            "SELECT t.a, s.n FROM {} LEFT JOIN LATERAL integer_series(1, 3) AS s(n) ON s.n = t.a ORDER BY t.a",
+            LATERAL_INPUT
+        );
+        let expected = [
+            "+---+---+",
+            "| a | n |",
+            "+---+---+",
+            "| 0 |   |",
+            "| 1 | 1 |",
+            "| 3 | 3 |",
+            "+---+---+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, &sql).await?);
+
+        // A condition on the outer row alone keeps or drops all of its function rows
+        let sql = format!(
+            "SELECT t.a, s.n FROM {} LEFT JOIN LATERAL integer_series(1, t.a) AS s(n) ON t.a > 1 ORDER BY t.a, s.n",
+            LATERAL_INPUT
+        );
+        let expected = [
+            "+---+---+",
+            "| a | n |",
+            "+---+---+",
+            "| 0 |   |",
+            "| 1 |   |",
+            "| 3 | 1 |",
+            "| 3 | 2 |",
+            "| 3 | 3 |",
+            "+---+---+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, &sql).await?);
+
+        let sql = format!(
+            "SELECT t.a, s.n FROM {} JOIN LATERAL integer_series(1, 3) AS s(n) ON s.n > t.a ORDER BY t.a, s.n",
+            LATERAL_INPUT
+        );
+        let expected = [
+            "+---+---+",
+            "| a | n |",
+            "+---+---+",
+            "| 0 | 1 |",
+            "| 0 | 2 |",
+            "| 0 | 3 |",
+            "| 1 | 2 |",
+            "| 1 | 3 |",
+            "+---+---+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, &sql).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lateral_join_with_ordinality() -> Result<()> {
+        let ctx = lateral_context();
+
+        // Ordinality counts from 1 for each outer row; columns are named after the
+        // alias, then `ordinality`
+        let sql = format!(
+            "SELECT * FROM {} LEFT JOIN LATERAL integer_series(t.a, 2) WITH ORDINALITY AS s ON true ORDER BY t.a, s.ordinality",
+            LATERAL_INPUT
+        );
+        let expected = [
+            "+---+---+------------+",
+            "| a | s | ordinality |",
+            "+---+---+------------+",
+            "| 0 | 0 | 1          |",
+            "| 0 | 1 | 2          |",
+            "| 0 | 2 | 3          |",
+            "| 1 | 1 | 1          |",
+            "| 1 | 2 | 2          |",
+            "| 3 |   |            |",
+            "+---+---+------------+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, &sql).await?);
+
+        // Without an alias, the function names the relation and its column
+        let sql = format!(
+            "SELECT t.a, integer_series.integer_series, integer_series.ordinality FROM {} CROSS JOIN LATERAL integer_series(t.a, 1) WITH ORDINALITY ORDER BY 1, 3",
+            LATERAL_INPUT
+        );
+        let expected = [
+            "+---+----------------+------------+",
+            "| a | integer_series | ordinality |",
+            "+---+----------------+------------+",
+            "| 0 | 0              | 1          |",
+            "| 0 | 1              | 2          |",
+            "| 1 | 1              | 1          |",
+            "+---+----------------+------------+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, &sql).await?);
+
+        Ok(())
+    }
+
+    /// Two lateral joins zipped by ordinality, with the second `ON` condition
+    /// referring to the first lateral join, then grouped: the shape PostgreSQL
+    /// clients use to read the columns of table constraints.
+    #[tokio::test]
+    async fn lateral_join_chained() -> Result<()> {
+        let ctx = lateral_context();
+
+        let sql = format!(
+            "SELECT t.a, array_agg(u.n ORDER BY u.p) AS u_n, array_agg(f.n ORDER BY f.p) AS f_n \
+            FROM {} \
+            LEFT JOIN LATERAL integer_series(1, t.a) WITH ORDINALITY AS u(n, p) ON true \
+            LEFT JOIN LATERAL integer_series(10, 11) WITH ORDINALITY AS f(n, p) ON f.p = u.p \
+            GROUP BY t.a ORDER BY t.a",
+            LATERAL_INPUT
+        );
+        let expected = [
+            "+---+-----------+------------+",
+            "| a | u_n       | f_n        |",
+            "+---+-----------+------------+",
+            "| 0 | []        | []         |",
+            "| 1 | [1]       | [10]       |",
+            "| 3 | [1, 2, 3] | [10, 11, ] |",
+            "+---+-----------+------------+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, &sql).await?);
+
+        Ok(())
+    }
+
+    /// The outer row comes from a join where both sides have a column `a`
+    #[tokio::test]
+    async fn lateral_join_outer_column_by_qualified_name() -> Result<()> {
+        let ctx = lateral_context();
+
+        let sql = "SELECT x.a, y.a, s.n FROM (SELECT 1 a) x CROSS JOIN (SELECT 2 a) y \
+            JOIN LATERAL integer_series(1, y.a) AS s(n) ON s.n >= y.a - 1 ORDER BY s.n";
+        let expected = [
+            "+---+---+---+",
+            "| a | a | n |",
+            "+---+---+---+",
+            "| 1 | 2 | 1 |",
+            "| 1 | 2 | 2 |",
+            "+---+---+---+",
+        ];
+        assert_batches_eq!(expected, &plan_and_collect(&ctx, sql).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lateral_join_unsupported() -> Result<()> {
+        let ctx = lateral_context();
+
+        let sql = format!(
+            "SELECT * FROM {} JOIN LATERAL integer_series(1, t.a) AS t(a) ON true",
+            LATERAL_INPUT
+        );
+        let err = plan_and_collect(&ctx, &sql).await.unwrap_err();
+        assert!(
+            err.to_string().contains("specified more than once"),
+            "{}",
+            err
+        );
+
+        let sql = format!(
+            "SELECT * FROM {} RIGHT JOIN LATERAL integer_series(1, t.a) AS s(n) ON true",
+            LATERAL_INPUT
+        );
+        let err = plan_and_collect(&ctx, &sql).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Unsupported LATERAL JOIN operator"),
+            "{}",
+            err
+        );
+
+        Ok(())
+    }
+
     fn integer_udtf() -> TableFunctionImplementation {
         make_table_function(move |args: &[ArrayRef]| {
             assert!(args.len() == 2);
