@@ -1007,7 +1007,10 @@ impl DefaultPhysicalPlanner {
                     Ok(Arc::new(GlobalLimitExec::new(input, *skip, *fetch)))
                 }
                 LogicalPlan::Subquery(Subquery { input, subqueries, types, schema }) => {
-                    let cursor = Arc::new(OuterQueryCursor::new(schema.as_ref().to_owned().into()));
+                    let cursor = Arc::new(
+                        OuterQueryCursor::new(schema.as_ref().to_owned().into())
+                            .with_input_schema(input.schema().clone()),
+                    );
                     let mut new_session_state = session_state.clone();
                     new_session_state.execution_props = new_session_state.execution_props.with_outer_query_cursor(cursor.clone());
                     new_session_state.config.target_partitions = 1;
@@ -1120,6 +1123,20 @@ pub fn create_physical_expr(
         }
         Expr::OuterColumn(_, c) => {
             let cursors = execution_props.outer_query_cursors.clone();
+            // Find the column by its qualified name when possible: outer rows often
+            // come from a join, where several columns can share a name
+            if let Some((cursor, index)) = cursors.iter().rev().find_map(|cursor| {
+                cursor
+                    .input_schema()
+                    .and_then(|schema| schema.index_of_column(c).ok())
+                    .map(|index| (cursor, index))
+            }) {
+                return Ok(Arc::new(OuterColumn::new_with_index(
+                    c.name.as_str(),
+                    index,
+                    cursor.clone(),
+                )));
+            }
             let cursor = cursors
                 .iter()
                 .rev()

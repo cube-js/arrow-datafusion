@@ -157,6 +157,12 @@ fn issue_filters(
     push_down(&state, &plan)
 }
 
+/// Outer columns of a correlated sub query don't decide where a predicate goes: a
+/// predicate over outer columns only stays where it is, like one over literals.
+fn predicate_columns(predicate: &Expr, columns: &mut HashSet<Column>) -> Result<()> {
+    utils::expr_to_local_columns(predicate, columns)
+}
+
 /// converts "A AND B AND C" => [A, B, C]
 fn split_members<'a>(predicate: &'a Expr, predicates: &mut Vec<&'a Expr>) {
     match predicate {
@@ -313,7 +319,7 @@ fn optimize(plan: &LogicalPlan, mut state: State) -> Result<LogicalPlan> {
                 .into_iter()
                 .try_for_each::<_, Result<()>>(|predicate| {
                     let mut columns: HashSet<Column> = HashSet::new();
-                    utils::expr_to_columns(predicate, &mut columns)?;
+                    predicate_columns(predicate, &mut columns)?;
                     if columns.is_empty() {
                         no_col_predicates.push(predicate)
                     } else {
@@ -361,7 +367,7 @@ fn optimize(plan: &LogicalPlan, mut state: State) -> Result<LogicalPlan> {
                 *predicate = rewrite(predicate, &projection)?;
 
                 columns.clear();
-                utils::expr_to_columns(predicate, columns)?;
+                predicate_columns(predicate, columns)?;
             }
 
             // Predicates that no longer reference any column after the rewrite
@@ -430,7 +436,7 @@ fn optimize(plan: &LogicalPlan, mut state: State) -> Result<LogicalPlan> {
                     *predicate = rewrite(predicate, &projection)?;
 
                     columns.clear();
-                    utils::expr_to_columns(predicate, columns)?;
+                    predicate_columns(predicate, columns)?;
                 }
             }
 

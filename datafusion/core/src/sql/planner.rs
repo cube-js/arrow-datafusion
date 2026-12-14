@@ -65,8 +65,8 @@ use sqlparser::ast::{
     JoinConstraint, JoinOperator, LimitClause, ObjectName, ObjectNamePart, OrderBy,
     OrderByKind, OrderByOptions, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Subscript,
-    TableFactor, TableWithJoins, TrimWhereField, UnaryOperator, Value, ValueWithSpan,
-    Values as SQLValues, WindowType,
+    TableAlias, TableFactor, TableWithJoins, TrimWhereField, UnaryOperator, Value,
+    ValueWithSpan, Values as SQLValues, WindowType,
 };
 use sqlparser::ast::{ColumnDef as SQLColumnDef, ColumnOption};
 use sqlparser::ast::{ObjectType, OrderByExpr, Statement};
@@ -560,6 +560,9 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
     }
 
     fn parse_relation_join(&self, left: LogicalPlan, join: Join) -> Result<LogicalPlan> {
+        if let TableFactor::Function { lateral: true, .. } = &join.relation {
+            return self.parse_lateral_join(left, join);
+        }
         let right = self.create_relation(join.relation)?;
         match join.join_operator {
             JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => {
@@ -580,6 +583,184 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                 other
             ))),
         }
+    }
+
+    /// Plans `left [LEFT] JOIN LATERAL f(...) ON ...` as a sub query run per row of
+    /// `left`. `ON` filters the rows of `f`, so `LEFT` keeps a row with no match.
+    fn parse_lateral_join(&self, left: LogicalPlan, join: Join) -> Result<LogicalPlan> {
+        let (subquery_type, constraint) = match join.join_operator {
+            JoinOperator::Join(constraint)
+            | JoinOperator::Inner(constraint)
+            | JoinOperator::CrossJoin(constraint) => (SubqueryType::Lateral, constraint),
+            JoinOperator::Left(constraint) | JoinOperator::LeftOuter(constraint) => {
+                (SubqueryType::LeftLateral, constraint)
+            }
+            other => {
+                return Err(DataFusionError::NotImplemented(format!(
+                    "Unsupported LATERAL JOIN operator {:?}",
+                    other
+                )))
+            }
+        };
+        let TableFactor::Function {
+            name,
+            args,
+            with_ordinality,
+            alias,
+            ..
+        } = join.relation
+        else {
+            return Err(DataFusionError::Internal(
+                "LATERAL JOIN expects a table function".to_string(),
+            ));
+        };
+
+        let with_outer_query_context = self
+            .with_context(|c| c.outer_query_context_schema.push(left.schema().clone()));
+        let mut plan = with_outer_query_context.plan_lateral_table_function(
+            &name,
+            args,
+            with_ordinality,
+            alias,
+        )?;
+        let relation = plan.schema().field(0).qualifier().cloned();
+        if left
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| field.qualifier() == relation.as_ref())
+        {
+            return Err(DataFusionError::Plan(format!(
+                "Table name \"{}\" specified more than once",
+                relation.unwrap_or_default()
+            )));
+        }
+        match constraint {
+            JoinConstraint::On(sql_expr) => {
+                let filter =
+                    with_outer_query_context.sql_to_rex(sql_expr, plan.schema())?;
+                if filter != lit(true) {
+                    plan = LogicalPlanBuilder::from(plan).filter(filter)?.build()?;
+                }
+            }
+            JoinConstraint::None => {}
+            other => {
+                return Err(DataFusionError::NotImplemented(format!(
+                    "Unsupported LATERAL JOIN constraint {:?}",
+                    other
+                )))
+            }
+        }
+
+        LogicalPlanBuilder::from(left)
+            .subquery(vec![plan], vec![subquery_type])?
+            .build()
+    }
+
+    /// Plans a table function in `FROM`: a single call over one empty row. Returns the
+    /// plan and the expressions of its columns.
+    fn plan_table_udf(
+        &self,
+        fun: Arc<TableUDF>,
+        args: Vec<FunctionArg>,
+    ) -> Result<(LogicalPlan, Vec<Expr>)> {
+        let udtf = Expr::TableUDF {
+            fun,
+            args: self.function_args_to_expr(args, &DFSchema::empty(), None)?,
+        };
+        let plan = table_udfs(
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: true,
+                schema: Arc::new(DFSchema::empty()),
+            }),
+            vec![udtf.clone()],
+        )?;
+        let exprs = rewrite_udtfs_to_columns(vec![udtf], (**plan.schema()).clone());
+        Ok((plan, exprs))
+    }
+
+    /// Plans the table function of a `LATERAL` join. Its columns are named as in
+    /// PostgreSQL: after the alias (or the function when there is none), then
+    /// `ordinality`, unless the alias lists column names.
+    fn plan_lateral_table_function(
+        &self,
+        name: &ObjectName,
+        args: Vec<FunctionArg>,
+        with_ordinality: bool,
+        alias: Option<TableAlias>,
+    ) -> Result<LogicalPlan> {
+        let fun_name = normalize_sql_object_name(name);
+        let fun = self
+            .schema_provider
+            .get_table_function_meta(&fun_name)
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!("Table function '{}' not found", fun_name))
+            })?;
+        let (mut plan, mut exprs) = self.plan_table_udf(fun, args)?;
+
+        let relation = match &alias {
+            Some(alias) => normalize_ident(alias.name.clone()),
+            None => name
+                .0
+                .last()
+                .map(object_name_part_to_string)
+                .unwrap_or(fun_name),
+        };
+        let mut names = vec![relation.clone()];
+
+        if with_ordinality {
+            // The sub query runs for one outer row at a time, so numbering its rows
+            // numbers the rows of the function.
+            let row_number = Expr::WindowFunction {
+                fun: WindowFunction::BuiltInWindowFunction(
+                    BuiltInWindowFunction::RowNumber,
+                ),
+                args: vec![],
+                partition_by: vec![],
+                order_by: vec![],
+                window_frame: None,
+            };
+            plan = LogicalPlanBuilder::from(plan)
+                .window(vec![row_number])?
+                .build()?;
+            // A window plan lists its window columns before its input columns
+            let row_number_column = plan
+                .schema()
+                .fields()
+                .first()
+                .map(|field| field.qualified_column())
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Window plan has no columns".to_string())
+                })?;
+            exprs.push(Expr::Cast {
+                expr: Box::new(Expr::Column(row_number_column)),
+                data_type: DataType::Int64,
+            });
+            names.push("ordinality".to_string());
+        }
+
+        if let Some(alias) = alias {
+            if alias.columns.len() > names.len() {
+                return Err(DataFusionError::Plan(format!(
+                    "Table function '{}' returns {} columns but {} names given as column alias",
+                    relation,
+                    names.len(),
+                    alias.columns.len(),
+                )));
+            }
+            for (name, column) in names.iter_mut().zip(alias.columns) {
+                *name = normalize_ident(column.name);
+            }
+        }
+
+        project_with_alias(
+            plan,
+            exprs
+                .into_iter()
+                .zip(names)
+                .map(|(expr, name)| expr.alias(&name)),
+            Some(relation),
+        )
     }
 
     fn parse_cross_join(
@@ -765,30 +946,12 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                         let table_udf =
                             self.schema_provider.get_table_function_meta(&table_name);
                         if let Some(table_udf) = table_udf {
-                            let udtf = Expr::TableUDF {
-                                fun: table_udf,
-                                args: self
-                                    .function_args_to_expr(args, &DFSchema::empty(), None)
-                                    .unwrap(),
-                            };
-
-                            let udtf_plan = table_udfs(
-                                LogicalPlan::EmptyRelation(EmptyRelation {
-                                    produce_one_row: true,
-                                    schema: Arc::new(DFSchema::empty()),
-                                }),
-                                vec![udtf.clone()],
-                            )
-                            .unwrap();
+                            let (udtf_plan, mut select_exprs) =
+                                self.plan_table_udf(table_udf, args)?;
 
                             if alias.is_none() {
                                 return Ok(udtf_plan);
                             }
-
-                            let mut select_exprs = rewrite_udtfs_to_columns(
-                                vec![udtf],
-                                udtf_plan.schema().clone().as_ref().to_owned(),
-                            );
 
                             let alias = alias.unwrap();
 
@@ -2135,7 +2298,7 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                         }
                     }
 
-                    if let Some(f) = self.context.outer_query_context_schema.iter().find_map(|s| s.field_with_unqualified_name(&id.value).ok()) {
+                    if let Some(f) = self.context.outer_query_context_schema.iter().rev().find_map(|s| s.field_with_unqualified_name(&id.value).ok()) {
                         return Ok(Box::new(Expr::OuterColumn(f.data_type().clone(), Column {
                             relation: None,
                             name: id.value,
@@ -2572,6 +2735,8 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
                         .context
                         .outer_query_context_schema
                         .iter()
+                        // the innermost query first, as the physical planner reads it
+                        .rev()
                         .find_map(|s| s.field_with_qualified_name(&relation, &name).ok())
                     {
                         // Access to an outer column from a subquery

@@ -286,7 +286,21 @@ pub enum SubqueryType {
     Exists,
     /// ANY(...) / ALL(...)
     AnyAll,
+    /// `JOIN LATERAL`: every row of the sub query is joined to the outer row,
+    /// which is dropped when the sub query returns no rows
+    Lateral,
+    /// `LEFT JOIN LATERAL`: like `Lateral`, but the outer row is kept with NULLs
+    /// when the sub query returns no rows
+    LeftLateral,
     // [NOT] IN(...) is not defined as it is implicitly evaluated as ANY = (...) / ALL <> (...)   // This will be extended with `AnyAll` type.
+}
+
+impl SubqueryType {
+    /// Whether the sub query is joined laterally: it returns any number of rows
+    /// and all of its columns, rather than one value per outer row
+    pub fn is_lateral(self) -> bool {
+        matches!(self, SubqueryType::Lateral | SubqueryType::LeftLateral)
+    }
 }
 
 impl Display for SubqueryType {
@@ -295,6 +309,8 @@ impl Display for SubqueryType {
             SubqueryType::Scalar => "Scalar",
             SubqueryType::Exists => "Exists",
             Self::AnyAll => "AnyAll",
+            Self::Lateral => "Lateral",
+            Self::LeftLateral => "LeftLateral",
         };
         write!(f, "{}", subquery_type)
     }
@@ -320,8 +336,8 @@ impl Subquery {
     /// Transform DataFusion schema according to subquery type
     pub fn transform_dfschema(schema: &DFSchema, typ: SubqueryType) -> DFSchema {
         match typ {
-            SubqueryType::Scalar => schema.clone(),
-            SubqueryType::Exists | SubqueryType::AnyAll => {
+            SubqueryType::Scalar | SubqueryType::Lateral => schema.clone(),
+            SubqueryType::Exists | SubqueryType::AnyAll | SubqueryType::LeftLateral => {
                 let new_fields = schema
                     .fields()
                     .iter()
@@ -343,7 +359,8 @@ impl Subquery {
     /// Transform Arrow field according to subquery type
     pub fn transform_field(field: &Field, typ: SubqueryType) -> Field {
         match typ {
-            SubqueryType::Scalar => field.clone(),
+            SubqueryType::Scalar | SubqueryType::Lateral => field.clone(),
+            SubqueryType::LeftLateral => field.clone().with_nullable(true),
             SubqueryType::Exists => Field::new(field.name(), DataType::Boolean, false), // Field will be transformed for `AnyAll` as well
             // ANY/ALL subquery converts subquery result rows into a list
             // and uses existing code evaluating ANY with a list to evaluate the result

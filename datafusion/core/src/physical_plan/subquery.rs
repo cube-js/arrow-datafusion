@@ -20,7 +20,7 @@
 //! of a projection on table `t1` where the expressions `a`, `b`, and `a+b` are the
 //! projection expressions. `SELECT` without `FROM` will only evaluate expressions.
 
-use arrow::compute::concat;
+use arrow::compute::{concat, take};
 use std::any::Any;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -30,7 +30,9 @@ use std::task::{Context, Poll};
 use crate::error::{DataFusionError, Result};
 use crate::logical_plan::{Subquery, SubqueryType};
 use crate::physical_plan::{DisplayFormatType, ExecutionPlan, Partitioning};
-use arrow::array::{new_null_array, ArrayRef, BooleanArray};
+use arrow::array::{
+    new_empty_array, new_null_array, ArrayRef, BooleanArray, UInt32Array,
+};
 use arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use arrow::error::{ArrowError, Result as ArrowResult};
 use arrow::record_batch::RecordBatch;
@@ -81,9 +83,23 @@ impl SubqueryExec {
     ) -> Result<Self> {
         let input_schema = input.schema();
 
+        if types.iter().any(|t| t.is_lateral()) && subqueries.len() != 1 {
+            return Err(DataFusionError::Internal(format!(
+                "A lateral sub query must be the only sub query of its node, but got {}",
+                subqueries.len()
+            )));
+        }
+
         let mut total_fields: Vec<FieldRef> =
             input_schema.fields().iter().cloned().collect();
         for (q, t) in subqueries.iter().zip(types.iter()) {
+            // other sub queries yield one value per outer row
+            if !t.is_lateral() && q.schema().fields().len() != 1 {
+                return Err(DataFusionError::Plan(format!(
+                    "Sub query should have only one column but got {}",
+                    q.schema().fields().len()
+                )));
+            }
             total_fields.extend(q.schema().fields().iter().map(|f| {
                 let field = Subquery::transform_field(f, *t);
                 // a scalar subquery yields NULL when it returns no rows, and
@@ -97,12 +113,6 @@ impl SubqueryExec {
         }
 
         let merged_schema = Schema::new_with_metadata(total_fields, HashMap::new());
-
-        if merged_schema.fields().len()
-            != input.schema().fields().len() + subqueries.len()
-        {
-            return Err(DataFusionError::Plan("One or more correlated sub queries use same column names which is not supported".to_string()));
-        }
 
         Ok(Self {
             input,
@@ -197,6 +207,19 @@ impl ExecutionPlan for SubqueryExec {
                 // they run; hold the lock so concurrent partitions don't move it.
                 let _cursor_guard = cursor_lock.lock().await;
                 cursor.set_batch(Arc::new(batch.clone()))?;
+                if let [subquery_type @ (SubqueryType::Lateral
+                | SubqueryType::LeftLateral)] = types.as_slice()
+                {
+                    return join_lateral(
+                        &batch,
+                        &subqueries[0],
+                        *subquery_type == SubqueryType::LeftLateral,
+                        &cursor,
+                        context,
+                        schema,
+                    )
+                    .await;
+                }
                 let mut subquery_arrays = vec![Vec::new(); subqueries.len()];
                 for i in 0..batch.num_rows() {
                     cursor.set_position(i)?;
@@ -238,9 +261,83 @@ impl ExecutionPlan for SubqueryExec {
     }
 
     fn statistics(&self) -> Statistics {
-        // TODO
-        self.input.statistics()
+        // A lateral sub query changes the number of rows
+        if self.types.iter().any(|t| t.is_lateral()) {
+            return Statistics::default();
+        }
+        // Sub query columns have no statistics, so the input's would be misaligned
+        Statistics {
+            column_statistics: None,
+            ..self.input.statistics()
+        }
     }
+}
+
+/// Joins every row of `batch` to the rows `subquery` returns for it: the outer row
+/// is repeated once per sub query row. When the sub query returns no rows, the outer
+/// row is dropped, or kept with NULLs in the sub query columns if `left` is set.
+async fn join_lateral(
+    batch: &RecordBatch,
+    subquery: &Arc<dyn ExecutionPlan>,
+    left: bool,
+    cursor: &OuterQueryCursor,
+    context: Arc<TaskContext>,
+    schema: SchemaRef,
+) -> ArrowResult<RecordBatch> {
+    if subquery.output_partitioning().partition_count() != 1 {
+        return Err(ArrowError::ComputeError(format!(
+            "Sub query should have only one partition but got {}",
+            subquery.output_partitioning().partition_count()
+        )));
+    }
+    let subquery_schema = subquery.schema();
+    let mut outer_indices: Vec<u32> = Vec::new();
+    let mut subquery_columns: Vec<Vec<ArrayRef>> =
+        vec![Vec::new(); subquery_schema.fields().len()];
+    for i in 0..batch.num_rows() {
+        cursor.set_position(i)?;
+        let mut stream = subquery.execute(0, context.clone()).await?;
+        let mut rows = 0;
+        while let Some(subquery_batch) = stream.next().await {
+            let subquery_batch = subquery_batch?;
+            rows += subquery_batch.num_rows();
+            for (columns, column) in
+                subquery_columns.iter_mut().zip(subquery_batch.columns())
+            {
+                columns.push(column.clone());
+            }
+        }
+        if rows == 0 && left {
+            rows = 1;
+            for (columns, field) in
+                subquery_columns.iter_mut().zip(subquery_schema.fields())
+            {
+                columns.push(new_null_array(field.data_type(), 1));
+            }
+        }
+        outer_indices.extend(std::iter::repeat(i as u32).take(rows));
+    }
+
+    let outer_indices = UInt32Array::from(outer_indices);
+    let mut columns = batch
+        .columns()
+        .iter()
+        .map(|column| take(column.as_ref(), &outer_indices, None))
+        .collect::<ArrowResult<Vec<_>>>()?;
+    for (columns_parts, field) in subquery_columns.iter().zip(subquery_schema.fields()) {
+        columns.push(if columns_parts.is_empty() {
+            new_empty_array(field.data_type())
+        } else {
+            concat(
+                columns_parts
+                    .iter()
+                    .map(|a| a.as_ref())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+            )?
+        });
+    }
+    RecordBatch::try_new(schema, columns)
 }
 
 /// Runs `subquery` for the outer row the cursor currently points at and returns
@@ -308,6 +405,11 @@ async fn evaluate_subquery(
             let list =
                 ScalarValue::List(Some(Box::new(scalars)), Box::new(data_type.clone()));
             Ok(list.to_array())
+        }
+        SubqueryType::Lateral | SubqueryType::LeftLateral => {
+            Err(ArrowError::ComputeError(
+                "A lateral sub query can't be evaluated to one value".to_string(),
+            ))
         }
     }
 }
