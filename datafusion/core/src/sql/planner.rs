@@ -585,11 +585,8 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         }
     }
 
-    /// Plans `left [LEFT] JOIN LATERAL f(...) [WITH ORDINALITY] [AS alias] ON ...` as a
-    /// sub query that runs once per row of `left`: the arguments of `f` and the `ON`
-    /// condition may refer to the columns of `left`. The `ON` condition filters the
-    /// rows of `f` for each outer row, so a `LEFT JOIN` keeps an outer row with NULLs
-    /// when no row of `f` matches.
+    /// Plans `left [LEFT] JOIN LATERAL f(...) ON ...` as a sub query run per row of
+    /// `left`. `ON` filters the rows of `f`, so `LEFT` keeps a row with no match.
     fn parse_lateral_join(&self, left: LogicalPlan, join: Join) -> Result<LogicalPlan> {
         let (subquery_type, constraint) = match join.join_operator {
             JoinOperator::Join(constraint)
@@ -660,9 +657,6 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
             .build()
     }
 
-    /// Plans the table function of a `LATERAL` join. Its columns are named as in
-    /// PostgreSQL: after the alias (or the function when there is none), then
-    /// `ordinality`, unless the alias lists column names.
     /// Plans a table function in `FROM`: a single call over one empty row. Returns the
     /// plan and the expressions of its columns.
     fn plan_table_udf(
@@ -685,6 +679,9 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         Ok((plan, exprs))
     }
 
+    /// Plans the table function of a `LATERAL` join. Its columns are named as in
+    /// PostgreSQL: after the alias (or the function when there is none), then
+    /// `ordinality`, unless the alias lists column names.
     fn plan_lateral_table_function(
         &self,
         name: &ObjectName,

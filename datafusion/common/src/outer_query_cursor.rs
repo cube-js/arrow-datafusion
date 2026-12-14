@@ -82,6 +82,13 @@ impl OuterQueryCursor {
 
     pub fn field_value_at(&self, index: usize) -> Result<ScalarValue> {
         self.with_current_row(|batch, pos| {
+            if index >= batch.num_columns() {
+                return Err(DataFusionError::Execution(format!(
+                    "Outer query column {} is out of bounds for {} columns",
+                    index,
+                    batch.num_columns()
+                )));
+            }
             ScalarValue::try_from_array(batch.column(index), pos)
         })
     }
