@@ -84,6 +84,7 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
         F: Future<Output = Result<()>>,
         F: Send + 'static,
     {
+        // Cube: span propagation is done by the JoinSetTracer (see trace_utils).
         self.join_set.spawn(task);
     }
 

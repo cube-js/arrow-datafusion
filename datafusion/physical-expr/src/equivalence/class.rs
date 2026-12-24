@@ -700,7 +700,13 @@ impl EquivalenceGroup {
     pub fn project(&self, mapping: &ProjectionMapping) -> Self {
         let projected_classes = self.iter().map(|cls| {
             let new_exprs = self.project_expressions(mapping, cls.iter());
-            EquivalenceClass::new(new_exprs.flatten())
+            let mut new_cls = EquivalenceClass::new(new_exprs.flatten());
+            // Cube: projected members are still equal to the class constant, so keep it. Otherwise
+            // a constant non-column expression, e.g. `CAST(a AS INT) = 1`, is dropped.
+            if !new_cls.exprs.is_empty() {
+                new_cls.constant.clone_from(&cls.constant);
+            }
+            new_cls
         });
 
         // The key is the source expression, and the value is the equivalence

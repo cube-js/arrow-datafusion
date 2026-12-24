@@ -2247,6 +2247,7 @@ mod tests {
             None,
             schema.as_ref(),
         );
+        // Cube's number-to-boolean coercion applies to comparisons, not to CASE branch types.
         assert!(expr.is_err());
 
         // then 1 is int32

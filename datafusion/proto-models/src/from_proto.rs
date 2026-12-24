@@ -348,6 +348,7 @@ impl TryFrom<&ParquetOptionsProto> for ParquetOptions {
                     }
                 }),
             pushdown_filters: proto.pushdown_filters,
+            split_row_group_reads: proto.split_row_group_reads,
             reorder_filters: proto.reorder_filters,
             force_filter_selections: proto.force_filter_selections,
             data_pagesize_limit: proto.data_pagesize_limit as usize,

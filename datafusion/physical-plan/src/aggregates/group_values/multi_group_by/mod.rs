@@ -27,7 +27,7 @@ pub mod row_backed;
 use std::mem::{self, size_of};
 
 use crate::aggregates::group_values::GroupValues;
-use crate::aggregates::group_values::multi_group_by::{
+pub use crate::aggregates::group_values::multi_group_by::{
     boolean::BooleanGroupValueBuilder, bytes::ByteGroupValueBuilder,
     bytes_view::ByteViewGroupValueBuilder,
     fixed_size_binary::FixedSizeBinaryGroupValueBuilder,

@@ -1189,11 +1189,15 @@ SELECT '2' NOT IN ('a','b',1)
 query error Cannot cast string 'a' to value of Int64 type
 SELECT '1' NOT IN ('a','b',1)
 
-query error Cannot cast string 'a' to value of Int64 type
+query B
 SELECT NULL IN ('a','b',1)
+----
+NULL
 
-query error Cannot cast string 'a' to value of Int64 type
+query B
 SELECT NULL NOT IN ('a','b',1)
+----
+NULL
 
 query error Cannot cast string 'a' to value of Int64 type
 SELECT '1' IN ('a','b',NULL,1)

@@ -1026,6 +1026,12 @@ config_namespace! {
         /// We plan to make this the default in the future.
         pub use_row_number_estimates_to_optimize_partitioning: bool, default = false
 
+        /// Cube: If true, makes SortPreservingMergeExec not parallelize merge sort inputs, to save
+        /// memory consumption of intermediate batches (1 in the mpsc channel buffer, and 1 in the
+        /// subtask waiting to be pushed onto the buffer).  If false, maintains upstream DF
+        /// behavior.
+        pub dont_parallelize_sort_preserving_merge_exec_inputs: bool, default = false
+
         /// Should DataFusion enforce batch size in joins or not. By default,
         /// DataFusion will not enforce batch size in joins. Enforcing batch size
         /// in joins can reduce memory usage when joining large
@@ -1229,6 +1235,10 @@ config_namespace! {
         /// (reading) If true, filter expressions are be applied during the parquet decoding operation to
         /// reduce the number of rows decoded. This optimization is sometimes called "late materialization".
         pub pushdown_filters: bool, default = false
+
+        /// (reading) Cube: Allows multiple I/O's per row group, if the batch size is small
+        /// enough, to load less data into memory at a time.
+        pub split_row_group_reads: bool, default = false
 
         /// (reading) If true, filter expressions evaluated during the parquet decoding operation
         /// will be reordered heuristically to minimize the cost of evaluation. If false,

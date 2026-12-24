@@ -716,6 +716,7 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
                 parquet_options::MetadataSizeHintOpt::MetadataSizeHint(size as u64)
             }),
             pushdown_filters: global_options.global.pushdown_filters,
+            split_row_group_reads: global_options.global.split_row_group_reads,
             reorder_filters: global_options.global.reorder_filters,
             force_filter_selections: global_options.global.force_filter_selections,
             data_pagesize_limit: global_options.global.data_pagesize_limit as u64,

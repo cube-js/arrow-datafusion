@@ -35,6 +35,7 @@ use datafusion_execution::memory_pool::{
 };
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use std::sync::Arc;
+use tracing_futures::Instrument;
 
 macro_rules! primitive_merge_helper {
     ($t:ty, $($v:ident),+) => {
@@ -46,16 +47,19 @@ macro_rules! merge_helper {
     ($t:ty, $sort:ident, $streams:ident, $schema:ident, $tracking_metrics:ident, $batch_size:ident, $fetch:ident, $reservation:ident, $enable_round_robin_tie_breaker:ident) => {{
         let streams =
             FieldCursorStream::<$t>::new($sort, $streams, $reservation.new_empty());
-        return Ok(SortPreservingMergeStream::new(
-            Box::new(streams),
-            $schema,
-            $tracking_metrics,
-            $batch_size,
-            $fetch,
-            $reservation,
-            $enable_round_robin_tie_breaker,
-        )
-        .into_stream());
+        return Ok(Box::pin(
+            SortPreservingMergeStream::new(
+                Box::new(streams),
+                $schema,
+                $tracking_metrics,
+                $batch_size,
+                $fetch,
+                $reservation,
+                $enable_round_robin_tie_breaker,
+            )
+            .into_stream()
+            .instrument(merge_sort_span()),
+        ));
     }};
 }
 
@@ -261,17 +265,25 @@ impl<'a> StreamingMergeBuilder<'a> {
             streams,
             reservation.new_empty(),
         )?;
-        Ok(SortPreservingMergeStream::new(
-            Box::new(streams),
-            schema,
-            metrics,
-            batch_size,
-            fetch,
-            reservation,
-            enable_round_robin_tie_breaker,
-        )
-        .into_stream())
+        Ok(Box::pin(
+            SortPreservingMergeStream::new(
+                Box::new(streams),
+                schema,
+                metrics,
+                batch_size,
+                fetch,
+                reservation,
+                enable_round_robin_tie_breaker,
+            )
+            .into_stream()
+            .instrument(merge_sort_span()),
+        ))
     }
+}
+
+/// Cube: tracing span for merge sorts.
+fn merge_sort_span() -> tracing::Span {
+    tracing::trace_span!("merge_sort")
 }
 
 #[cfg(test)]

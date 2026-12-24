@@ -289,6 +289,9 @@ pub(super) struct ParquetMorselizer {
     /// Maximum size of the predicate cache, in bytes. If none, uses
     /// the arrow-rs default.
     pub max_predicate_cache_size: Option<usize>,
+    /// Cube: perform multiple I/O's per row group, if the batch size is smaller
+    /// than the row group size.
+    pub split_row_group_reads: bool,
     /// Maximum `IN (...)` list size that the pruning predicate will rewrite
     /// into per-value statistics checks. Lists longer than this skip
     /// container-level pruning. Sourced from
@@ -456,6 +459,7 @@ struct PreparedParquetOpen {
     expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
     predicate_creation_errors: Count,
     max_predicate_cache_size: Option<usize>,
+    split_row_group_reads: bool,
     max_in_list_size: usize,
     reverse_row_groups: bool,
     sort_order_for_reorder: Option<LexOrdering>,
@@ -853,6 +857,7 @@ impl ParquetMorselizer {
             expr_adapter_factory: Arc::clone(&self.expr_adapter_factory),
             predicate_creation_errors,
             max_predicate_cache_size: self.max_predicate_cache_size,
+            split_row_group_reads: self.split_row_group_reads,
             max_in_list_size: self.max_in_list_size,
             reverse_row_groups: self.reverse_row_groups,
             sort_order_for_reorder: self.sort_order_for_reorder.clone(),
@@ -1485,6 +1490,8 @@ impl RowGroupsPrunedParquetOpen {
 
             let mut builder =
                 decoder_config.build(prepared_access_plan, reader_metadata.clone());
+            // Cube: optionally split row group reads into multiple I/O operations.
+            builder = builder.with_split_row_group_reads(prepared.split_row_group_reads);
             if let Some(row_filter) = row_filter_generator.next_filter() {
                 builder = builder.with_row_filter(row_filter);
                 if let Some(max_predicate_cache_size) = prepared.max_predicate_cache_size
@@ -1806,6 +1813,7 @@ mod test {
         enable_row_group_stats_pruning: bool,
         coerce_int96: Option<TimeUnit>,
         max_predicate_cache_size: Option<usize>,
+        split_row_group_reads: bool,
         max_in_list_size: usize,
         reverse_row_groups: bool,
         preserve_order: bool,
@@ -2017,6 +2025,7 @@ mod test {
                 enable_row_group_stats_pruning: false,
                 coerce_int96: None,
                 max_predicate_cache_size: None,
+                split_row_group_reads: false,
                 max_in_list_size: MAX_IN_LIST_SIZE,
                 reverse_row_groups: false,
                 preserve_order: false,
@@ -2195,6 +2204,7 @@ mod test {
                 #[cfg(feature = "parquet_encryption")]
                 encryption_factory: None,
                 max_predicate_cache_size: self.max_predicate_cache_size,
+                split_row_group_reads: self.split_row_group_reads,
                 max_in_list_size: self.max_in_list_size,
                 reverse_row_groups: self.reverse_row_groups,
                 sort_order_for_reorder: None,

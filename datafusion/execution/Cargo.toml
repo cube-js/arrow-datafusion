@@ -73,6 +73,8 @@ tokio-util = { workspace = true, features = ["io"] }
 url = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["fs"] }
+tracing = { workspace = true }
+tracing-futures = { workspace = true }
 
 [dev-dependencies]
 chrono = { workspace = true }

@@ -2309,10 +2309,23 @@ mod test {
         )?;
 
         let empty = empty_with_type(DataType::Int64);
+        let plan =
+            LogicalPlan::Projection(Projection::try_new(vec![expr.clone()], empty)?);
+        // Cube: We support type conversion for boolean-int comparisons.
+        assert_analyzed_plan_eq!(
+            plan,
+            @r"
+        Projection: CAST(a AS Boolean) IS TRUE
+          EmptyRelation: rows=0
+        "
+        )?;
+
+        // Cube: Add original test case for non-coercion but with a non-numeric type.
+        let empty = empty_with_type(DataType::Binary);
         let plan = LogicalPlan::Projection(Projection::try_new(vec![expr], empty)?);
         assert_type_coercion_error(
             plan,
-            "Cannot infer common argument type for comparison operation Int64 IS DISTINCT FROM Boolean",
+            "Cannot infer common argument type for comparison operation Binary IS DISTINCT FROM Boolean",
         )?;
 
         // is not true
@@ -2561,11 +2574,13 @@ mod test {
         "
         )?;
 
-        let empty = empty_with_type(Utf8);
+        // Cube: Using Binary instead of Utf8, because string->boolean coercion has been added.
+        // let empty = empty_with_type(Utf8);
+        let empty = empty_with_type(DataType::Binary);
         let plan = LogicalPlan::Projection(Projection::try_new(vec![expr], empty)?);
         assert_type_coercion_error(
             plan,
-            "Cannot infer common argument type for comparison operation Utf8 IS DISTINCT FROM Boolean",
+            "Cannot infer common argument type for comparison operation Binary IS DISTINCT FROM Boolean",
         )?;
 
         // is not unknown

@@ -158,6 +158,8 @@ tokio = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4", "js"] }
 zstd = { workspace = true, optional = true }
+tracing = { workspace = true }
+tracing-futures = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }

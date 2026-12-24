@@ -1060,16 +1060,17 @@ impl AsLogicalPlan for LogicalPlanNode {
                     union.inputs.len() >= 2,
                     "Protobuf deserialization error, Union requires at least two inputs."
                 );
-                let (first, rest) = union.inputs.split_first().unwrap();
-                let mut builder = LogicalPlanBuilder::from(
-                    first.try_into_logical_plan(ctx, extension_codec)?,
-                );
 
-                for i in rest {
-                    let plan = i.try_into_logical_plan(ctx, extension_codec)?;
-                    builder = builder.union(plan)?;
+                let mut input_plans = Vec::with_capacity(union.inputs.len());
+                for input in &union.inputs {
+                    input_plans.push(Arc::new(
+                        input.try_into_logical_plan(ctx, extension_codec)?,
+                    ));
                 }
-                builder.build()
+                // Cube: build the Union directly so that nested unions round trip unflattened.
+                Ok(LogicalPlan::Union(
+                    datafusion_expr::Union::try_new_with_loose_types(input_plans)?,
+                ))
             }
             LogicalPlanType::CrossJoin(crossjoin) => {
                 let left = into_logical_plan!(crossjoin.left, ctx, extension_codec)?;

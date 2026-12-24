@@ -30,8 +30,6 @@ use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
 use datafusion::execution::options::{ArrowReadOptions, JsonReadOptions};
-use datafusion::optimizer::Optimizer;
-use datafusion::optimizer::optimize_unions::OptimizeUnions;
 use datafusion_common::parquet_config::DFParquetWriterVersion;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_functions_aggregate::sum::sum_distinct;
@@ -177,6 +175,107 @@ async fn roundtrip_logical_plan() -> Result<()> {
     )?;
     assert_eq!(format!("{topk_plan:?}"), format!("{logical_round_trip:?}"));
     Ok(())
+}
+
+async fn run_simple_roundtrip_with_table_name(table_name: &str) -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_csv(
+        format!("`{table_name}`"),
+        "tests/testdata/test.csv",
+        CsvReadOptions::default(),
+    )
+    .await?;
+    let scan = ctx
+        .table(format!("`{table_name}`"))
+        .await?
+        .into_optimized_plan()?;
+    let proj_scan = LogicalPlan::Projection(datafusion_expr::Projection::try_new(
+        vec![
+            col(format!("`{table_name}`.a")),
+            col(format!("`{table_name}`.b")),
+        ],
+        Arc::new(scan),
+    )?);
+    let extension_codec = TopKExtensionCodec {};
+    let bytes = logical_plan_to_bytes_with_extension_codec(&proj_scan, &extension_codec)?;
+    let logical_round_trip = logical_plan_from_bytes_with_extension_codec(
+        &bytes,
+        &ctx.task_ctx(),
+        &extension_codec,
+    )?;
+    let formatted_proj_scan = format!("{proj_scan:?}");
+    // Sanity check that formatting includes the table name.
+    assert!(formatted_proj_scan.contains(table_name));
+    assert_eq!(formatted_proj_scan, format!("{logical_round_trip:?}"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_logical_plan_noncapitalized() -> Result<()> {
+    run_simple_roundtrip_with_table_name("table1").await
+}
+
+#[tokio::test]
+async fn roundtrip_logical_plan_capitalized() -> Result<()> {
+    run_simple_roundtrip_with_table_name("Table1").await
+}
+
+async fn run_roundtrip_with_column_names(
+    table_name: &str,
+    column_name: &str,
+) -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_csv(
+        format!("`{table_name}`"),
+        "tests/testdata/test.csv",
+        CsvReadOptions::default(),
+    )
+    .await?;
+    let scan = ctx
+        .table(format!("`{table_name}`"))
+        .await?
+        .into_optimized_plan()?;
+    println!("Constructed scan");
+    let proj_scan = LogicalPlan::Projection(datafusion_expr::Projection::try_new(
+        vec![
+            col(format!("`{table_name}`.a")).alias(column_name),
+            col(format!("`{table_name}`.b")),
+        ],
+        Arc::new(scan),
+    )?);
+    println!("Constructed proj_scan");
+    let proj_scan_ii = LogicalPlan::Projection(datafusion_expr::Projection::try_new(
+        vec![
+            col(format!("`{column_name}`")),
+            col(format!("`{table_name}`.b")),
+        ],
+        Arc::new(proj_scan),
+    )?);
+    println!("Constructed proj_scan_ii");
+    let extension_codec = TopKExtensionCodec {};
+    let bytes =
+        logical_plan_to_bytes_with_extension_codec(&proj_scan_ii, &extension_codec)?;
+    let logical_round_trip = logical_plan_from_bytes_with_extension_codec(
+        &bytes,
+        &ctx.task_ctx(),
+        &extension_codec,
+    )?;
+    let formatted_proj_scan = format!("{proj_scan_ii:?}");
+    // Sanity check that formatting includes the table name.
+    assert!(formatted_proj_scan.contains(table_name));
+    assert!(formatted_proj_scan.contains(column_name));
+    assert_eq!(formatted_proj_scan, format!("{logical_round_trip:?}"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_logical_plan_noncapitalized_column() -> Result<()> {
+    run_roundtrip_with_column_names("Table1", "alpha").await
+}
+
+#[tokio::test]
+async fn roundtrip_logical_plan_capitalized_column() -> Result<()> {
+    run_roundtrip_with_column_names("Table1", "Alpha").await
 }
 
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -3544,13 +3643,9 @@ async fn roundtrip_union_query() -> Result<()> {
     ctx.register_csv("t2", "tests/testdata/test.csv", CsvReadOptions::default())
         .await?;
     let logical_round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
-    // proto deserialization only supports 2-way union, hence this plan has nested unions
-    // apply the flatten unions optimizer rule to be able to compare
-    let optimizer = Optimizer::with_rules(vec![Arc::new(OptimizeUnions::new())]);
-    let unnested = optimizer.optimize(logical_round_trip, &(ctx.state()), |_x, _y| {})?;
     assert_eq!(
         format!("{}", plan.display_indent_schema()),
-        format!("{}", unnested.display_indent_schema()),
+        format!("{}", logical_round_trip.display_indent_schema()),
     );
     Ok(())
 }

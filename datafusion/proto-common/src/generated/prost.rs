@@ -815,6 +815,11 @@ pub struct ParquetOptions {
     /// default = false
     #[prost(bool, tag = "5")]
     pub pushdown_filters: bool,
+    /// Cube: allows multiple I/O's per row group, if the batch size is small enough.
+    ///
+    /// default = false
+    #[prost(bool, tag = "1000")]
+    pub split_row_group_reads: bool,
     /// default = false
     #[prost(bool, tag = "6")]
     pub reorder_filters: bool,

@@ -246,7 +246,7 @@ impl From<Column> for protobuf::Column {
     fn from(c: Column) -> Self {
         Self {
             relation: c.relation.map(|relation| protobuf::ColumnRelation {
-                relation: relation.to_string(),
+                relation: relation.to_quoted_string(),
             }),
             name: c.name,
         }
@@ -902,6 +902,7 @@ impl TryFrom<&ParquetOptions> for protobuf::ParquetOptions {
             skip_metadata: value.skip_metadata,
             metadata_size_hint_opt: value.metadata_size_hint.map(|v| protobuf::parquet_options::MetadataSizeHintOpt::MetadataSizeHint(v as u64)),
             pushdown_filters: value.pushdown_filters,
+            split_row_group_reads: value.split_row_group_reads,
             reorder_filters: value.reorder_filters,
             force_filter_selections: value.force_filter_selections,
             data_pagesize_limit: value.data_pagesize_limit as u64,

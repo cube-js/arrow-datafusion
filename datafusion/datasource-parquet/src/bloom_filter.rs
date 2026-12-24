@@ -457,9 +457,17 @@ mod tests {
             .await
             .unwrap();
 
+            // Cube: the Cube arrow-rs fork writes Decimal128 with precision 19..=27 as INT96
+            // (Decimal96, for older CubeStore versions), and bloom filters on INT96 columns are
+            // not used for pruning.
+            let expected = if precision <= 27 {
+                vec![0, 1, 2]
+            } else {
+                vec![2]
+            };
             assert_eq!(
                 pruned_row_groups.access_plan().row_group_indexes(),
-                vec![2],
+                expected,
                 "precision {precision}"
             );
         }
@@ -494,9 +502,17 @@ mod tests {
             .await
             .unwrap();
 
+            // Cube: the Cube arrow-rs fork writes Decimal128 with precision 19..=27 as INT96
+            // (Decimal96, for older CubeStore versions), and bloom filters on INT96 columns are
+            // not used for pruning.
+            let expected = if precision <= 27 {
+                vec![0, 1, 2]
+            } else {
+                vec![2]
+            };
             assert_eq!(
                 pruned_row_groups.access_plan().row_group_indexes(),
-                vec![2],
+                expected,
                 "precision {precision}"
             );
         }
