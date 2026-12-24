@@ -36,6 +36,12 @@ pub struct BooleanGroupValueBuilder<const NULLABLE: bool> {
     nulls: MaybeNullBufferBuilder,
 }
 
+impl<const NULLABLE: bool> Default for BooleanGroupValueBuilder<NULLABLE> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<const NULLABLE: bool> BooleanGroupValueBuilder<NULLABLE> {
     /// Create a new `BooleanGroupValueBuilder`
     pub fn new() -> Self {

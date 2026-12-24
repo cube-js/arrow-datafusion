@@ -136,8 +136,13 @@ impl OptimizerRule for PushDownLimit {
                     }
                 } else {
                     sort.fetch = new_fetch;
-                    limit.input = Arc::new(LogicalPlan::Sort(sort));
-                    Ok(Transformed::yes(LogicalPlan::Limit(limit)))
+                    let new_plan = if skip > 0 {
+                        limit.input = Arc::new(LogicalPlan::Sort(sort));
+                        LogicalPlan::Limit(limit)
+                    } else {
+                        LogicalPlan::Sort(sort)
+                    };
+                    Ok(Transformed::yes(new_plan))
                 }
             }
             LogicalPlan::Projection(mut proj) => {
@@ -638,9 +643,8 @@ mod test {
         assert_optimized_plan_equal!(
             plan,
             @r"
-        Limit: skip=0, fetch=10
-          Sort: test.a ASC NULLS LAST, fetch=10
-            TableScan: test
+        Sort: test.a ASC NULLS LAST, fetch=10
+          TableScan: test
         "
         )
     }

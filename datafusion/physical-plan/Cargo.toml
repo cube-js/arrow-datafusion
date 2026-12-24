@@ -89,6 +89,8 @@ pin-project-lite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-futures = { workspace = true }
 
 [dev-dependencies]
 arrow-data = { workspace = true }

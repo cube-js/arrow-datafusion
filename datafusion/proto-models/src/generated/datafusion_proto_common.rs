@@ -815,6 +815,9 @@ pub struct ParquetOptions {
     /// default = false
     #[prost(bool, tag = "5")]
     pub pushdown_filters: bool,
+    /// Cube: default = false
+    #[prost(bool, tag = "1000")]
+    pub split_row_group_reads: bool,
     /// default = false
     #[prost(bool, tag = "6")]
     pub reorder_filters: bool,

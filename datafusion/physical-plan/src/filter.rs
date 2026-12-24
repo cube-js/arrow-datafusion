@@ -1226,6 +1226,7 @@ impl FilterExecMetrics {
     }
 }
 
+#[tracing::instrument(level = "trace", skip(batch))]
 pub fn batch_filter(
     batch: &RecordBatch,
     predicate: &Arc<dyn PhysicalExpr>,
@@ -3901,6 +3902,52 @@ mod tests {
         assert_eq!(
             statistics.column_statistics[0].distinct_count,
             Precision::Inexact(20)
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cube_filter_tests {
+    use super::*;
+    use crate::empty::EmptyExec;
+    use crate::expressions::{binary, cast, col, lit};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::ScalarValue;
+
+    #[test]
+    fn filter_projection_keeps_expression_constant() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("e", DataType::Utf8, true),
+            Field::new("m", DataType::Utf8, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("h", DataType::Int64, true),
+        ]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let p1 = binary(col("e", &schema)?, Operator::Eq, lit("QC"), &schema)?;
+        let p2 = binary(
+            cast(col("m", &schema)?, &schema, DataType::Int32)?,
+            Operator::Eq,
+            lit(ScalarValue::Int32(Some(202612))),
+            &schema,
+        )?;
+        let p3 = binary(col("s", &schema)?, Operator::Eq, lit("PSE"), &schema)?;
+        let pred = binary(
+            binary(p1, Operator::And, p2, &schema)?,
+            Operator::And,
+            p3,
+            &schema,
+        )?;
+        let f = FilterExecBuilder::new(pred, input)
+            .apply_projection(Some(vec![1, 2, 3]))?
+            .build()?;
+        let out = f.schema();
+        let c = cast(col("m", &out)?, &out, DataType::Int32)?;
+        assert!(
+            f.properties()
+                .equivalence_properties()
+                .is_expr_constant(&c)
+                .is_some()
         );
         Ok(())
     }

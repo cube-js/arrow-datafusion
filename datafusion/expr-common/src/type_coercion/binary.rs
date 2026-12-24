@@ -956,6 +956,7 @@ pub fn comparison_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
         return Some(lhs_type.clone());
     }
     binary_numeric_coercion(lhs_type, rhs_type)
+        .or_else(|| number_boolean_coercion(lhs_type, rhs_type))
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, comparison_coercion))
         .or_else(|| ree_coercion(lhs_type, rhs_type, true, comparison_coercion))
         .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
@@ -963,11 +964,22 @@ pub fn comparison_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
         .or_else(|| list_coercion(lhs_type, rhs_type, comparison_coercion))
         .or_else(|| null_coercion(lhs_type, rhs_type))
         .or_else(|| string_numeric_coercion(lhs_type, rhs_type))
+        .or_else(|| string_boolean_coercion_as_boolean(lhs_type, rhs_type))
         .or_else(|| string_temporal_coercion(lhs_type, rhs_type))
         .or_else(|| binary_coercion(lhs_type, rhs_type))
         .or_else(|| struct_coercion(lhs_type, rhs_type, comparison_coercion))
         .or_else(|| map_coercion(lhs_type, rhs_type, comparison_coercion))
         .or_else(|| union_coercion(lhs_type, rhs_type))
+}
+
+/// Cube: Coerce `lhs_type` and `rhs_type` to Boolean when doing a number-vs.-bool comparison.
+fn number_boolean_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+    match (lhs_type, rhs_type) {
+        (Boolean, _) if rhs_type.is_numeric() => Some(Boolean),
+        (_, Boolean) if lhs_type.is_numeric() => Some(Boolean),
+        _ => None,
+    }
 }
 
 /// Coerce a numeric/string pair to the numeric type.
@@ -997,6 +1009,19 @@ fn string_numeric_union_coercion(
         (_, rhs @ (Utf8 | LargeUtf8 | Utf8View)) if lhs_type.is_numeric() => {
             Some(rhs.clone())
         }
+        _ => None,
+    }
+}
+
+/// Cube: Coerce a string/boolean pair to Boolean for comparisons.
+fn string_boolean_coercion_as_boolean(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+    match (lhs_type, rhs_type) {
+        (Utf8 | LargeUtf8 | Utf8View, Boolean)
+        | (Boolean, Utf8 | LargeUtf8 | Utf8View) => Some(Boolean),
         _ => None,
     }
 }

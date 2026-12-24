@@ -203,6 +203,7 @@ use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use itertools::Itertools;
 use topk::hash_table::is_supported_hash_key_type;
 use topk::heap::is_supported_heap_type;
+use tracing_futures::Instrument;
 
 mod aggregate_hash_table;
 mod aggregate_stream;
@@ -513,7 +514,7 @@ impl PhysicalGroupBy {
     }
 
     /// The number of expressions in the output schema.
-    fn num_output_exprs(&self) -> usize {
+    pub fn num_output_exprs(&self) -> usize {
         let mut num_exprs = self.expr.len();
         if self.has_grouping_set {
             num_exprs += 1
@@ -592,7 +593,7 @@ impl PhysicalGroupBy {
     ///
     /// This might be different from the `group_fields` that might contain internal expressions that
     /// should not be part of the output schema.
-    fn output_fields(&self, input_schema: &Schema) -> Result<Vec<FieldRef>> {
+    pub fn output_fields(&self, input_schema: &Schema) -> Result<Vec<FieldRef>> {
         let mut fields = self.group_fields(input_schema)?;
         fields.truncate(self.num_output_exprs());
         Ok(fields)
@@ -696,15 +697,31 @@ enum StreamType {
 impl From<StreamType> for SendableRecordBatchStream {
     fn from(stream: StreamType) -> Self {
         match stream {
-            StreamType::AggregateStream(stream) => Box::pin(stream),
-            StreamType::PartialHash(stream) => Box::pin(stream),
-            StreamType::PartialReduceHash(stream) => Box::pin(stream),
-            StreamType::FinalHash(stream) => Box::pin(stream),
-            StreamType::SingleHash(stream) => Box::pin(stream),
+            StreamType::AggregateStream(stream) => {
+                Box::pin(stream.instrument(tracing::trace_span!("AggregateStream")))
+            }
+            StreamType::PartialHash(stream) => {
+                Box::pin(stream.instrument(tracing::trace_span!("PartialHash")))
+            }
+            StreamType::PartialReduceHash(stream) => {
+                Box::pin(stream.instrument(tracing::trace_span!("PartialReduceHash")))
+            }
+            StreamType::FinalHash(stream) => {
+                Box::pin(stream.instrument(tracing::trace_span!("FinalHash")))
+            }
+            StreamType::SingleHash(stream) => {
+                Box::pin(stream.instrument(tracing::trace_span!("SingleHash")))
+            }
             StreamType::OrderedPartialAggregate(stream) => stream.into_stream(),
-            StreamType::OrderedFinalAggregate(stream) => Box::pin(stream),
-            StreamType::GroupedHash(stream) => Box::pin(stream),
-            StreamType::GroupedPriorityQueue(stream) => Box::pin(stream),
+            StreamType::OrderedFinalAggregate(stream) => {
+                Box::pin(stream.instrument(tracing::trace_span!("OrderedFinalAggregate")))
+            }
+            StreamType::GroupedHash(stream) => {
+                Box::pin(stream.instrument(tracing::trace_span!("GroupedHash")))
+            }
+            StreamType::GroupedPriorityQueue(stream) => {
+                Box::pin(stream.instrument(tracing::trace_span!("GroupedPriorityQueue")))
+            }
         }
     }
 }

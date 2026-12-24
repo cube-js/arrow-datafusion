@@ -556,17 +556,11 @@ impl TreeNodeRewriter for ConstEvaluator {
                 ConstSimplifyResult::NotSimplified(s, m) => {
                     Ok(Transformed::no(Expr::Literal(s, m)))
                 }
-                ConstSimplifyResult::SimplifyRuntimeError(err, expr) => {
-                    // For CAST expressions with literal inputs, propagate the error at plan time rather than deferring to execution time.
-                    // This provides clearer error messages and fails fast.
-                    if let Expr::Cast(Cast { ref expr, .. })
-                    | Expr::TryCast(TryCast { ref expr, .. }) = expr
-                        && matches!(expr.as_ref(), Expr::Literal(_, _))
-                    {
-                        return Err(err);
-                    }
-                    // For other expressions (like CASE, COALESCE), preserve the original
-                    // to allow short-circuit evaluation at execution time
+                ConstSimplifyResult::SimplifyRuntimeError(_err, expr) => {
+                    // Cube: preserve the original expression and defer any error to execution
+                    // time, as DataFusion 46 did. Cube's comparison coercion casts string
+                    // literals to numbers, and a literal that does not cast must not fail
+                    // planning (for example, the query might read no rows at all).
                     Ok(Transformed::yes(expr))
                 }
             },
@@ -5253,14 +5247,12 @@ mod tests {
             ),
         ));
 
-        // The simplification should now fail with an error at plan time
+        // Cube: the cast is left in place, and fails at execution time instead.
         let schema = test_schema();
         let simplifier =
             ExprSimplifier::new(SimplifyContext::builder().with_schema(schema).build());
-        let result = simplifier.simplify(expr);
-        assert!(result.is_err(), "Expected error for invalid cast");
-        let err_msg = result.unwrap_err().to_string();
-        assert_contains!(err_msg, "Error parsing timestamp");
+        let result = simplifier.simplify(expr.clone()).unwrap();
+        assert_eq!(result, expr);
     }
 
     fn if_not_null(expr: Expr, then: bool) -> Expr {

@@ -77,6 +77,7 @@ pub mod coalesce_partitions;
 pub mod column_rewriter;
 pub mod common;
 pub mod coop;
+pub mod cube_ext;
 pub mod display;
 pub mod distribution_requirements;
 pub mod empty;

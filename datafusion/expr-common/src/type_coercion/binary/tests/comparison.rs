@@ -63,6 +63,13 @@ fn test_decimal_binary_comparison_coercion() -> Result<()> {
     let result_type =
         BinaryTypeCoercer::new(&input_decimal, &Operator::Eq, &DataType::Boolean)
             .get_input_types();
+    // Cube: this passes with number->bool coercion
+    assert!(result_type.is_ok());
+
+    // Cube: a failing case
+    let result_type =
+        BinaryTypeCoercer::new(&input_decimal, &Operator::Eq, &DataType::Binary)
+            .get_input_types();
     assert!(result_type.is_err());
     Ok(())
 }

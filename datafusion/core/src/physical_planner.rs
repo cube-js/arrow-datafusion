@@ -4394,7 +4394,12 @@ mod tests {
             .filter(col("c12").lt(lit(0.05)))?
             .project(vec![col("c1").in_list(list, false)])?
             .build()?;
-        let e = plan(&logical_plan).await.unwrap_err().to_string();
+        // Cube: a literal that doesn't cast fails the query at execution time, not planning.
+        let plan = plan(&logical_plan).await?;
+        let e = crate::physical_plan::collect(plan, SessionContext::new().task_ctx())
+            .await
+            .unwrap_err()
+            .to_string();
 
         assert_contains!(&e, "Cannot cast string 'a' to value of Int64 type");
 

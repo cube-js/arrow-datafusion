@@ -1803,6 +1803,7 @@ pub async fn collect_partitioned(
     let mut join_set = JoinSet::new();
     // Execute the plan and collect the results into batches.
     streams.into_iter().enumerate().for_each(|(idx, stream)| {
+        // Cube: datafusion_common_runtime::JoinSet propagates tracing via its JoinSetTracer.
         join_set.spawn(async move {
             let result: Result<Vec<RecordBatch>> = stream.try_collect().await;
             (idx, result)

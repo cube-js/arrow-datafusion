@@ -818,3 +818,64 @@ fn get_sort_exprs(
 }
 
 // Tests are in tests/cases/enforce_sorting.rs
+
+/// Cube: the sorting half of [`EnsureRequirements`](super::EnsureRequirements), without
+/// distribution enforcement.
+///
+/// CubeStore distributes work across its own workers and plans partitioning itself, so it runs
+/// sort enforcement alone, as the former `EnforceSorting` rule did before DataFusion merged it
+/// with `EnforceDistribution`.
+#[derive(Default, Debug)]
+pub struct EnforceSorting {}
+
+impl EnforceSorting {
+    #[expect(missing_docs)]
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+impl crate::PhysicalOptimizerRule for EnforceSorting {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &datafusion_common::config::ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion_common::tree_node::{TransformedResult, TreeNode};
+        use replace_with_order_preserving_variants::OrderPreservationContext;
+        use sort_pushdown::{SortPushDown, assign_initial_requirements, pushdown_sorts};
+
+        let sort_ctx = PlanWithCorrespondingSort::new_default(plan);
+        let sort_ctx = sort_ctx.transform_up(ensure_sorting)?.data;
+        let plan = if config.optimizer.repartition_sorts {
+            let ctx = PlanWithCorrespondingCoalescePartitions::new_default(sort_ctx.plan);
+            ctx.transform_up(parallelize_sorts).data()?.plan
+        } else {
+            sort_ctx.plan
+        };
+        let ctx = OrderPreservationContext::new_default(plan);
+        let plan = ctx
+            .transform_up(|c| {
+                replace_with_order_preserving_variants::replace_with_order_preserving_variants(
+                    c, false, true, config,
+                )
+            })
+            .data()?
+            .plan;
+        let mut sort_pushdown = SortPushDown::new_default(plan);
+        assign_initial_requirements(&mut sort_pushdown);
+        let adjusted = pushdown_sorts(sort_pushdown)?;
+        adjusted
+            .plan
+            .transform_up(|p| Ok(Transformed::yes(replace_with_partial_sort(p)?)))
+            .data()
+    }
+
+    fn name(&self) -> &str {
+        "EnforceSorting"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}

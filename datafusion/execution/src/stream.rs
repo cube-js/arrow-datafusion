@@ -58,3 +58,21 @@ pub trait RecordBatchStream: Stream<Item = Result<RecordBatch>> {
 /// [`Stream`]s there is no mechanism to prevent callers polling  so returning
 /// `Ready(None)` is recommended.
 pub type SendableRecordBatchStream = Pin<Box<dyn RecordBatchStream + Send>>;
+
+// Cube extension
+impl<T> RecordBatchStream for tracing_futures::Instrumented<T>
+where
+    T: Stream<Item = Result<RecordBatch>>,
+    T: RecordBatchStream,
+{
+    fn schema(&self) -> SchemaRef {
+        self.inner().schema()
+    }
+}
+
+// Cube extension: lets an already boxed stream be instrumented.
+impl RecordBatchStream for SendableRecordBatchStream {
+    fn schema(&self) -> SchemaRef {
+        self.as_ref().schema()
+    }
+}
