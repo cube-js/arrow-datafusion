@@ -1759,8 +1759,6 @@ dependencies = [
  "tempfile",
  "test-utils",
  "tokio",
- "tracing",
- "tracing-futures",
  "url",
  "uuid",
  "zstd",
@@ -2144,7 +2142,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "tracing",
  "tracing-futures",
  "url",
 ]

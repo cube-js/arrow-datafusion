@@ -131,7 +131,7 @@ fn new_subtask_span() -> Option<SpawnSpans> {
     Some(SpawnSpans { parent, child })
 }
 
-/// Executes future [f] in a new tokio thread. Catches panics.
+/// Executes future `f` in a new tokio thread. Catches panics.
 pub fn spawn_with_catch_unwind<F, T, E>(f: F) -> JoinHandle<Result<T, E>>
 where
     F: Future<Output = Result<T, E>> + Send + 'static,
@@ -147,7 +147,7 @@ where
     spawn(task)
 }
 
-/// Executes future [f] in a new tokio thread. Feeds the result into [tx] oneshot channel. Catches panics.
+/// Executes future `f` in a new tokio thread. Feeds the result into `tx` oneshot channel. Catches panics.
 pub fn spawn_oneshot_with_catch_unwind<F, T, E>(
     f: F,
     tx: futures::channel::oneshot::Sender<Result<T, E>>,
@@ -166,7 +166,7 @@ where
     spawn(task)
 }
 
-/// Executes future [f] in a new tokio thread. Catches panics and feeds them into a [tx] mpsc channel
+/// Executes future `f` in a new tokio thread. Catches panics and feeds them into a `tx` mpsc channel
 pub fn spawn_mpsc_with_catch_unwind<F, T, E>(
     f: F,
     mut tx: futures::channel::mpsc::Sender<Result<T, E>>,
@@ -187,7 +187,7 @@ where
     spawn(task)
 }
 
-/// Executes fn [f] in a new tokio thread. Catches panics and feeds them into a [tx] mpsc channel.
+/// Executes fn `f` in a new tokio thread. Catches panics and feeds them into a `tx` mpsc channel.
 pub fn spawn_blocking_mpsc_with_catch_unwind<F, R, T, E>(
     f: F,
     tx: tokio::sync::mpsc::Sender<Result<T, E>>,
