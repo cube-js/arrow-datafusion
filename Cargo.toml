@@ -89,30 +89,30 @@ version = "55.2.0"
 #
 # See for more details: https://github.com/rust-lang/cargo/issues/11329
 apache-avro = { version = "0.21", default-features = false }
-arrow = { git = "https://github.com/cube-js/arrow-rs.git", branch = "claude/df-arrow-version-upgrade-c37dzn", features = [
+arrow = { git = "https://github.com/cube-js/arrow-rs.git", branch = "df-55.2.0", features = [
     "prettyprint",
     "chrono-tz",
 ] }
-arrow-avro = { git = "https://github.com/cube-js/arrow-rs.git", branch = "claude/df-arrow-version-upgrade-c37dzn", default-features = false, features = [
+arrow-avro = { git = "https://github.com/cube-js/arrow-rs.git", branch = "df-55.2.0", default-features = false, features = [
     "deflate",
     "snappy",
     "zstd",
     "bzip2",
     "xz",
 ] }
-arrow-buffer = { git = "https://github.com/cube-js/arrow-rs.git", branch = "claude/df-arrow-version-upgrade-c37dzn", default-features = false }
-arrow-data = { git = "https://github.com/cube-js/arrow-rs.git", branch = "claude/df-arrow-version-upgrade-c37dzn", default-features = false }
-arrow-flight = { git = "https://github.com/cube-js/arrow-rs.git", branch = "claude/df-arrow-version-upgrade-c37dzn", features = [
+arrow-buffer = { git = "https://github.com/cube-js/arrow-rs.git", branch = "df-55.2.0", default-features = false }
+arrow-data = { git = "https://github.com/cube-js/arrow-rs.git", branch = "df-55.2.0", default-features = false }
+arrow-flight = { git = "https://github.com/cube-js/arrow-rs.git", branch = "df-55.2.0", features = [
     "flight-sql-experimental",
 ] }
 # Both codecs are required here to make sure that code paths like
 # file-spilling have access to all compression codecs.
-arrow-ipc = { git = "https://github.com/cube-js/arrow-rs.git", branch = "claude/df-arrow-version-upgrade-c37dzn", default-features = false, features = [
+arrow-ipc = { git = "https://github.com/cube-js/arrow-rs.git", branch = "df-55.2.0", default-features = false, features = [
     "lz4",
     "zstd",
 ] }
-arrow-ord = { git = "https://github.com/cube-js/arrow-rs.git", branch = "claude/df-arrow-version-upgrade-c37dzn", default-features = false }
-arrow-schema = { git = "https://github.com/cube-js/arrow-rs.git", branch = "claude/df-arrow-version-upgrade-c37dzn", default-features = false }
+arrow-ord = { git = "https://github.com/cube-js/arrow-rs.git", branch = "df-55.2.0", default-features = false }
+arrow-schema = { git = "https://github.com/cube-js/arrow-rs.git", branch = "df-55.2.0", default-features = false }
 async-trait = "0.1.89"
 bigdecimal = "0.4.8"
 bytes = "1.11"
@@ -178,7 +178,7 @@ memchr = "2.8.1"
 num-traits = { version = "0.2" }
 object_store = { version = "0.13.2", default-features = false }
 parking_lot = "0.12"
-parquet = { git = "https://github.com/cube-js/arrow-rs.git", branch = "claude/df-arrow-version-upgrade-c37dzn", default-features = false, features = [
+parquet = { git = "https://github.com/cube-js/arrow-rs.git", branch = "df-55.2.0", default-features = false, features = [
     "arrow",
     "async",
     "object_store",

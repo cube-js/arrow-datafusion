@@ -867,9 +867,10 @@ fn select_filter_cannot_use_alias() {
 
 #[test]
 fn select_neg_filter() {
-    // NOT requires a boolean expression; applying it to a Utf8 column is an error
+    // NOT requires a boolean expression; applying it to a timestamp column is an error.
+    // Cube: strings and numbers coerce to boolean.
     let sql = "SELECT id, first_name, last_name \
-                   FROM person WHERE NOT state";
+                   FROM person WHERE NOT birth_date";
     let err = logical_plan(sql).unwrap_err();
     assert!(
         err.to_string()

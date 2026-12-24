@@ -438,24 +438,26 @@ fn test_unary_op_minus_with_non_column() -> Result<()> {
 
 #[test]
 fn test_unary_op_not_with_column() -> Result<()> {
-    let query = "SELECT NOT /*whole*/first_name/*whole*/ FROM person";
+    // Cube: strings and numbers coerce to boolean, a timestamp doesn't.
+    let query = "SELECT NOT /*whole*/birth_date/*whole*/ FROM person";
     let spans = get_spans(query);
     let diag = do_query(query);
-    assert_snapshot!(diag.message, @"NOT cannot be used with Utf8");
+    assert_snapshot!(diag.message, @"NOT cannot be used with Timestamp(ns)");
     assert_eq!(diag.span, Some(spans["whole"]));
     assert_snapshot!(diag.notes[0].message, @"NOT can only be used with boolean expressions");
-    assert_snapshot!(diag.helps[0].message, @"perhaps you need to cast person.first_name");
+    assert_snapshot!(diag.helps[0].message, @"perhaps you need to cast person.birth_date");
     Ok(())
 }
 
 #[test]
 fn test_unary_op_not_with_non_column() -> Result<()> {
-    let query = "SELECT NOT 'a'";
+    // Cube: strings and numbers coerce to boolean, binary values don't.
+    let query = "SELECT NOT X'61'";
     let diag = do_query(query);
-    assert_eq!(diag.message, "NOT cannot be used with Utf8");
+    assert_eq!(diag.message, "NOT cannot be used with Binary");
     assert_snapshot!(diag.notes[0].message, @"NOT can only be used with boolean expressions");
     assert_eq!(diag.notes[0].span, None);
-    assert_snapshot!(diag.helps[0].message, @r#"perhaps you need to cast Utf8("a")"#);
+    assert_snapshot!(diag.helps[0].message, @r#"perhaps you need to cast Binary("97")"#);
     assert_eq!(diag.helps[0].span, None);
     assert_eq!(diag.span, None);
     Ok(())
