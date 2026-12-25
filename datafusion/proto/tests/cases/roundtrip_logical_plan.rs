@@ -73,7 +73,8 @@ use datafusion_common::format::{
 use datafusion_common::scalar::ScalarStructBuilder;
 use datafusion_common::{
     Constraints, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, SplitPoint,
-    TableReference, internal_datafusion_err, internal_err, not_impl_err, plan_err,
+    TableReference, assert_contains, internal_datafusion_err, internal_err, not_impl_err,
+    plan_err,
 };
 use datafusion_execution::TaskContext;
 use datafusion_expr::dml::CopyTo;
@@ -91,7 +92,7 @@ use datafusion_expr::{
     Accumulator, AggregateUDF, ColumnarValue, DmlStatement, ExprFunctionExt,
     ExprSchemable, HigherOrderUDF, LimitEffect, Literal, LogicalPlan, LogicalPlanBuilder,
     Operator, PartitionEvaluator, RangePartitioning, Repartition, ScalarUDF, Signature,
-    TryCast, Volatility, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    TryCast, Union, Volatility, WindowFrame, WindowFrameBound, WindowFrameUnits,
     WindowFunctionDefinition, WindowUDF, WindowUDFImpl, WriteOp,
 };
 use datafusion_functions_aggregate::average::avg_udaf;
@@ -3647,6 +3648,72 @@ async fn roundtrip_union_query() -> Result<()> {
         format!("{}", plan.display_indent_schema()),
         format!("{}", logical_round_trip.display_indent_schema()),
     );
+    Ok(())
+}
+
+/// Derives schemas of unions with the qualifiers of the first input, as DataFusion 46 did.
+#[derive(Debug)]
+struct QualifiedUnionCodec;
+
+impl LogicalExtensionCodec for QualifiedUnionCodec {
+    fn try_decode(
+        &self,
+        _buf: &[u8],
+        _inputs: &[LogicalPlan],
+        _ctx: &TaskContext,
+    ) -> Result<Extension> {
+        not_impl_err!("No extension codec provided")
+    }
+
+    fn try_encode(&self, _node: &Extension, _buf: &mut Vec<u8>) -> Result<()> {
+        not_impl_err!("No extension codec provided")
+    }
+
+    fn try_decode_table_provider(
+        &self,
+        _buf: &[u8],
+        _table_ref: &TableReference,
+        _schema: SchemaRef,
+        _ctx: &TaskContext,
+    ) -> Result<Arc<dyn TableProvider>> {
+        not_impl_err!("No extension codec provided")
+    }
+
+    fn try_encode_table_provider(
+        &self,
+        _table_ref: &TableReference,
+        _node: Arc<dyn TableProvider>,
+        _buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        not_impl_err!("No extension codec provided")
+    }
+
+    fn try_decode_union(&self, inputs: Vec<Arc<LogicalPlan>>) -> Result<Union> {
+        let schema = Arc::clone(inputs[0].schema());
+        Ok(Union { inputs, schema })
+    }
+}
+
+#[tokio::test]
+async fn codec_decodes_unions_with_qualified_columns() -> Result<()> {
+    let input = |table: &str| -> Result<Arc<LogicalPlan>> {
+        let values = LogicalPlanBuilder::values(vec![vec![lit(1i64)]])?;
+        Ok(Arc::new(values.alias(table)?.build()?))
+    };
+    let union = QualifiedUnionCodec.try_decode_union(vec![input("t1")?, input("t2")?])?;
+    let plan = LogicalPlanBuilder::from(LogicalPlan::Union(union))
+        .project(vec![(col("t1.column1") + lit(1i64)).alias("n")])?
+        .build()?;
+    let bytes = logical_plan_to_bytes_with_extension_codec(&plan, &QualifiedUnionCodec)?;
+
+    let ctx = SessionContext::new().task_ctx();
+    let decoded =
+        logical_plan_from_bytes_with_extension_codec(&bytes, &ctx, &QualifiedUnionCodec)?;
+    assert_eq!(decoded, plan);
+
+    // By default unions have no qualifiers.
+    let err = logical_plan_from_bytes(&bytes, &ctx).unwrap_err();
+    assert_contains!(err.to_string(), "No field named t1.column1");
     Ok(())
 }
 

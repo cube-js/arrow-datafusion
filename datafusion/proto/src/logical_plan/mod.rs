@@ -68,8 +68,8 @@ use datafusion_expr::{
     logical_plan::{
         Aggregate, CreateCatalog, CreateCatalogSchema, CreateExternalTable, CreateView,
         DdlStatement, Distinct, EmptyRelation, Extension, Join, Prepare, Projection,
-        Repartition, Sort, SubqueryAlias, TableScan, TableScanBuilder, Values, Window,
-        builder::project,
+        Repartition, Sort, SubqueryAlias, TableScan, TableScanBuilder, Union, Values,
+        Window, builder::project,
     },
 };
 use datafusion_proto_common::protobuf_common;
@@ -220,6 +220,15 @@ pub trait LogicalExtensionCodec: Debug + Send + Sync + std::any::Any {
 
     fn try_encode_udwf(&self, _node: &WindowUDF, _buf: &mut Vec<u8>) -> Result<()> {
         Ok(())
+    }
+
+    /// Cube: builds a decoded [`Union`] from its inputs.
+    ///
+    /// The encoded plan doesn't carry the schema of a union, so it is derived again here. Override
+    /// this to decode plans of versions that derived it differently.
+    fn try_decode_union(&self, inputs: Vec<Arc<LogicalPlan>>) -> Result<Union> {
+        // Built directly so that nested unions round trip unflattened.
+        Union::try_new_with_loose_types(inputs)
     }
 }
 
@@ -1067,9 +1076,8 @@ impl AsLogicalPlan for LogicalPlanNode {
                         input.try_into_logical_plan(ctx, extension_codec)?,
                     ));
                 }
-                // Cube: build the Union directly so that nested unions round trip unflattened.
                 Ok(LogicalPlan::Union(
-                    datafusion_expr::Union::try_new_with_loose_types(input_plans)?,
+                    extension_codec.try_decode_union(input_plans)?,
                 ))
             }
             LogicalPlanType::CrossJoin(crossjoin) => {
