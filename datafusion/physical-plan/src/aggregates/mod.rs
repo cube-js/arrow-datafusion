@@ -191,7 +191,7 @@ use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
 use datafusion_physical_expr::{
-    ConstExpr, EquivalenceProperties, physical_exprs_contains,
+    ConstExpr, EquivalenceProperties, Partitioning, physical_exprs_contains,
 };
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, fmt_sql};
 use datafusion_physical_expr_common::sort_expr::{
@@ -1015,20 +1015,11 @@ impl AggregateExec {
         let required_input_ordering =
             LexRequirement::new(new_requirements).map(OrderingRequirements::new_soft);
 
-        // If our aggregation has grouping sets then our base grouping exprs will
-        // be expanded based on the flags in `group_by.groups` where for each
-        // group we swap the grouping expr for `null` if the flag is `true`
-        // That means that each index in `indices` is valid if and only if
-        // it is not null in every group
-        let indices: Vec<usize> = indices
-            .into_iter()
-            .filter(|idx| group_by.groups.iter().all(|group| !group[*idx]))
-            .collect();
-
-        let input_order_mode = if indices.len() == groupby_exprs.len()
-            && !indices.is_empty()
-            && group_by.groups.len() == 1
-        {
+        // Each input batch is expanded once per grouping set, so the expanded
+        // rows aren't ordered, even by a key that is in every set.
+        let input_order_mode = if group_by.has_grouping_set() {
+            InputOrderMode::Linear
+        } else if indices.len() == groupby_exprs.len() && !indices.is_empty() {
             InputOrderMode::Sorted
         } else if !indices.is_empty() {
             InputOrderMode::PartiallySorted(indices)
@@ -1040,15 +1031,19 @@ impl AggregateExec {
         let group_expr_mapping =
             ProjectionMapping::try_new(group_by.expr.clone(), &input.schema())?;
 
-        let cache = Self::compute_properties(
-            &input,
-            Arc::clone(&schema),
-            &group_expr_mapping,
-            group_by.is_true_no_grouping(),
-            &mode,
-            &input_order_mode,
-            aggr_expr.as_ref(),
-        )?;
+        let cache = if group_by.has_grouping_set() {
+            Self::compute_grouping_set_properties(&input, Arc::clone(&schema))
+        } else {
+            Self::compute_properties(
+                &input,
+                Arc::clone(&schema),
+                &group_expr_mapping,
+                group_by.is_true_no_grouping(),
+                &mode,
+                &input_order_mode,
+                aggr_expr.as_ref(),
+            )?
+        };
 
         let mut exec = AggregateExec {
             mode,
@@ -1430,6 +1425,24 @@ impl AggregateExec {
             emission_type,
             input.boundedness(),
         ))
+    }
+
+    /// Properties of an aggregate that expands grouping sets.
+    ///
+    /// A set replaces the keys it leaves out with nulls, so constants, orderings
+    /// and hash partitioning of the input don't hold for the output.
+    fn compute_grouping_set_properties(
+        input: &Arc<dyn ExecutionPlan>,
+        schema: SchemaRef,
+    ) -> PlanProperties {
+        PlanProperties::new(
+            EquivalenceProperties::new(schema),
+            Partitioning::UnknownPartitioning(
+                input.output_partitioning().partition_count(),
+            ),
+            EmissionType::Final,
+            input.boundedness(),
+        )
     }
 
     pub fn input_order_mode(&self) -> &InputOrderMode {

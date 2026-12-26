@@ -348,3 +348,45 @@ query TT
 SELECT MIN(p), MAX(p) FROM (SELECT p FROM hive_partitioned_empty GROUP BY p)
 ----
 NULL NULL
+
+# A filter or the input's order makes a grouping column constant or sorted, but a
+# grouping set without that column replaces it with NULL. The final aggregate must
+# not take a change of its value as the end of a group.
+statement ok
+set datafusion.execution.batch_size = 8;
+
+statement ok
+CREATE TABLE grouping_constant AS
+SELECT v % 50 AS a, v % 2 AS b, v FROM generate_series(0, 999) AS t(v);
+
+query II
+SELECT count(*), sum(c) FROM (
+  SELECT a, b, count(*) AS c FROM grouping_constant
+  WHERE b = 0 GROUP BY GROUPING SETS ((a, b), (a), (b))
+)
+----
+51 1500
+
+query II
+SELECT count(*), sum(c) FROM (
+  SELECT a, b, count(*) AS c FROM grouping_constant
+  WHERE b = 0 GROUP BY GROUPING SETS ((b, a), (b, a), (a), (a))
+)
+----
+100 2000
+
+# The input is sorted by a column that is in every set
+query II
+SELECT count(*), sum(c) FROM (
+  SELECT v, b, count(*) AS c
+  FROM (SELECT v, b FROM grouping_constant ORDER BY v LIMIT 1000)
+  GROUP BY GROUPING SETS ((v, b), (v))
+)
+----
+2000 2000
+
+statement ok
+DROP TABLE grouping_constant;
+
+statement ok
+RESET datafusion.execution.batch_size;
