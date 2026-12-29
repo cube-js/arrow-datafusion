@@ -333,6 +333,15 @@ fn criterion_benchmark(c: &mut Criterion) {
         b.iter(|| logical_plan(&ctx, &rt, "SELECT * FROM t1000"))
     });
 
+    // Many wide `SELECT *` branches, as in a query over the partitions of a table
+    let union_all_from_t1 = format!(
+        "SELECT a1, SUM(a2) FROM ({}) AS t GROUP BY a1",
+        vec!["SELECT * FROM t1"; 50].join(" UNION ALL ")
+    );
+    c.bench_function("logical_union_50_select_all_from_200", |b| {
+        b.iter(|| logical_plan(&ctx, &rt, &union_all_from_t1))
+    });
+
     // Test simplest
     c.bench_function("physical_select_all_from_1000", |b| {
         b.iter(|| physical_plan(&ctx, &rt, "SELECT * FROM t1000"))

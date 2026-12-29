@@ -389,8 +389,9 @@ impl DFSchema {
             .filter(|(_, (q, f))| match (qualifier, q) {
                 // field to lookup is qualified.
                 // current field is qualified and not shared between relations, compare both
-                // qualifier and name.
-                (Some(q), Some(field_q)) => q.resolved_eq(field_q) && f.name() == name,
+                // qualifier and name. The name goes first: the fields of one relation
+                // share the qualifier, so it rarely rules a field out.
+                (Some(q), Some(field_q)) => f.name() == name && q.resolved_eq(field_q),
                 // field to lookup is qualified but current field is unqualified.
                 (Some(_), None) => false,
                 // field to lookup is unqualified, no need to compare qualifier
