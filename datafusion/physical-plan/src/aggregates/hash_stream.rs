@@ -1575,7 +1575,7 @@ mod tests {
     use crate::execution_plan::ExecutionPlan;
     use crate::test::TestMemoryExec;
 
-    use arrow::array::{Int32Array, Int64Array};
+    use arrow::array::{AsArray, Int32Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::Result;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
@@ -1686,6 +1686,67 @@ mod tests {
             "Unexpected number of groups",
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_partial_hash_stream_count_distinct_emits_early() -> Result<()> {
+        // The set of distinct values grows past the limit. When the stream then hands
+        // its groups on, the accumulator has to release the grown set too, otherwise
+        // the reservation still fails.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_col", DataType::Int32, false),
+            Field::new("value_col", DataType::Int64, false),
+        ]));
+        let (batches, rows) = (20, 1000);
+        let input = (0..batches)
+            .map(|batch| {
+                let ids = batch * rows..(batch + 1) * rows;
+                let groups = ids.clone().map(|id| id / 2);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(groups)),
+                        Arc::new(Int64Array::from_iter_values(ids.map(i64::from))),
+                    ],
+                )
+                .map_err(Into::into)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(150 * 1024, 1.0)
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let group_expr = vec![(col("group_col", &schema)?, "group_col".to_string())];
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("value_col", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("distinct_values")
+                .distinct()
+                .build()?,
+        )];
+        let exec = TestMemoryExec::try_new(&[input], Arc::clone(&schema), None)?;
+        let exec = Arc::new(TestMemoryExec::update_cache(&Arc::new(exec)));
+        let aggregate_exec = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(group_expr),
+            aggr_expr,
+            vec![None],
+            exec,
+            Arc::clone(&schema),
+        )?;
+
+        let mut stream = PartialHashAggregateStream::new(&aggregate_exec, &task_ctx, 0)?;
+        let (mut groups, mut values) = (0, 0);
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            groups += batch.num_rows();
+            values += batch.column(1).as_list::<i32>().values().len();
+        }
+        assert_eq!(groups, (batches * rows / 2) as usize);
+        assert_eq!(values, (batches * rows) as usize);
         Ok(())
     }
 
