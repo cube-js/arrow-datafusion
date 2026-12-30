@@ -47,7 +47,9 @@ use crate::{
     PlanProperties, ReplaceChildrenOptions, Statistics, validate_child_count,
 };
 
-use arrow::array::{Array, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array};
+use arrow::array::{
+    Array, AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array,
+};
 use arrow::compute::take_arrays;
 use arrow::datatypes::{DataType, Schema, SchemaRef, UInt32Type};
 use arrow_schema::SortOptions;
@@ -267,18 +269,93 @@ impl OutputChannel {
 /// Cheap to [`Clone`]: both fields are [`Arc`]s.
 #[derive(Clone)]
 struct SharedCoalescer {
-    inner: Arc<Mutex<LimitedBatchCoalescer>>,
+    inner: Arc<Mutex<BufferedRows>>,
     active_senders: Arc<AtomicUsize>,
 }
 
+/// Rows of all output partitions together that wait for others, in bytes. They aren't in the
+/// memory pool, and with long values a full batch for each partition can be gigabytes.
+const MAX_BUFFERED_BYTES: usize = 64 << 20;
+/// Batches of this size are large enough, however many output partitions there are.
+const MIN_BUFFERED_BYTES: usize = 1 << 20;
+/// Most bytes of an input batch that an input task copies at once.
+const MAX_COPIED_BYTES: usize = 8 << 20;
+
+struct BufferedRows {
+    coalescer: LimitedBatchCoalescer,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl BufferedRows {
+    /// Rows that are longer than usual don't wait for a full batch.
+    fn push(&mut self, batch: RecordBatch) -> Result<()> {
+        let (rows, bytes) = (batch.num_rows(), sliced_size(&batch));
+        if self.bytes + bytes > self.max_bytes {
+            self.flush()?;
+        }
+        let expected_rows = self.coalescer.buffered_rows() + rows;
+        self.coalescer.push_batch(batch)?;
+        let buffered_rows = self.coalescer.buffered_rows();
+        self.bytes = if buffered_rows == expected_rows {
+            self.bytes + bytes
+        } else {
+            // A batch became full, so what is left is from the last one.
+            bytes / rows.max(1) * buffered_rows
+        };
+        if self.bytes >= self.max_bytes {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.bytes = 0;
+        self.coalescer.finish_buffered_batch()
+    }
+}
+
+/// Splits a batch into pieces of which copies can be held at once.
+fn split_to_copy(batch: RecordBatch) -> Vec<RecordBatch> {
+    let rows = batch.num_rows();
+    let pieces = sliced_size(&batch).div_ceil(MAX_COPIED_BYTES);
+    if pieces <= 1 {
+        return vec![batch];
+    }
+    let step = rows.div_ceil(pieces).max(1);
+    let starts = (0..rows).step_by(step);
+    starts
+        .map(|start| batch.slice(start, step.min(rows - start)))
+        .collect()
+}
+
+/// The bytes of the rows of a batch, whose arrays may be parts of larger ones.
+fn sliced_size(batch: &RecordBatch) -> usize {
+    let columns = batch.columns().iter();
+    let sizes = columns.map(|column| match column.data_type() {
+        DataType::Utf8View => column.as_string_view().total_bytes_len(),
+        DataType::BinaryView => column.as_binary_view().total_bytes_len(),
+        _ => {
+            let size = column.to_data().get_slice_memory_size();
+            size.unwrap_or_else(|_| column.get_array_memory_size())
+        }
+    });
+    sizes.sum()
+}
+
 impl SharedCoalescer {
-    fn new(schema: SchemaRef, target_batch_size: usize, num_senders: usize) -> Self {
+    fn new(
+        schema: SchemaRef,
+        target_batch_size: usize,
+        num_senders: usize,
+        max_bytes: usize,
+    ) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(LimitedBatchCoalescer::new(
-                schema,
-                target_batch_size,
-                None,
-            ))),
+            inner: Arc::new(Mutex::new(BufferedRows {
+                coalescer: LimitedBatchCoalescer::new(schema, target_batch_size, None),
+                bytes: 0,
+                max_bytes,
+            })),
             active_senders: Arc::new(AtomicUsize::new(num_senders)),
         }
     }
@@ -288,8 +365,8 @@ impl SharedCoalescer {
     fn push_and_drain(&self, batch: RecordBatch) -> Result<Vec<RecordBatch>> {
         let mut acc = Vec::new();
         let mut c = self.inner.lock();
-        c.push_batch(batch)?;
-        while let Some(b) = c.next_completed_batch() {
+        c.push(batch)?;
+        while let Some(b) = c.coalescer.next_completed_batch() {
             acc.push(b);
         }
         Ok(acc)
@@ -305,8 +382,8 @@ impl SharedCoalescer {
         }
         let mut acc = Vec::new();
         let mut c = self.inner.lock();
-        c.finish()?;
-        while let Some(b) = c.next_completed_batch() {
+        c.coalescer.finish()?;
+        while let Some(b) = c.coalescer.next_completed_batch() {
             acc.push(b);
         }
         Ok(acc)
@@ -542,6 +619,8 @@ impl RepartitionExecState {
                     input.schema(),
                     context.session_config().batch_size(),
                     num_input_partitions,
+                    (MAX_BUFFERED_BYTES / num_output_partitions.max(1))
+                        .max(MIN_BUFFERED_BYTES),
                 )
             });
 
@@ -2146,22 +2225,29 @@ impl RepartitionExec {
                 continue;
             }
 
-            for res in partitioner.partition_iter(batch)? {
-                let (partition, batch) = res?;
+            // Round robin passes batches on as they are, others copy the rows.
+            let pieces = match partitioner.state {
+                BatchPartitionerState::RoundRobin { .. } => vec![batch],
+                _ => split_to_copy(batch),
+            };
+            for batch in pieces {
+                for res in partitioner.partition_iter(batch)? {
+                    let (partition, batch) = res?;
 
-                let timer = metrics.send_time[partition].timer();
-                // if there is still a receiver, send to it
-                if let Some(output_channel) = output_channels.get_mut(&partition) {
-                    for batch in output_channel.coalesce(batch)? {
-                        if output_channel.send(batch).await.is_err() {
-                            // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
-                            // so ignore this channel from now on.
-                            output_channels.remove(&partition);
-                            break;
+                    let timer = metrics.send_time[partition].timer();
+                    // if there is still a receiver, send to it
+                    if let Some(output_channel) = output_channels.get_mut(&partition) {
+                        for batch in output_channel.coalesce(batch)? {
+                            if output_channel.send(batch).await.is_err() {
+                                // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
+                                // so ignore this channel from now on.
+                                output_channels.remove(&partition);
+                                break;
+                            }
                         }
                     }
+                    timer.done();
                 }
-                timer.done();
             }
 
             // If the input stream is endless, we may spin forever and
@@ -3797,6 +3883,48 @@ mod tests {
         let output_stream1 = exec.execute(1, Arc::clone(&task_ctx)).unwrap();
         let batch1 = crate::common::collect(output_stream1).await.unwrap();
         assert!(batch0.is_empty() || batch1.is_empty());
+        Ok(())
+    }
+
+    /// Repartitions batches with texts of this length, and returns the rows of each batch.
+    async fn rows_of_batches_with_texts(length: usize, view: bool) -> Result<Vec<usize>> {
+        const ROWS: usize = 1000;
+        let data_type = if view {
+            DataType::Utf8View
+        } else {
+            DataType::Utf8
+        };
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("t", data_type.clone(), false)]));
+        let batches = (0..32).map(|batch| {
+            let texts = (0..ROWS).map(|i| format!("{:>length$}", batch * ROWS + i));
+            let texts: ArrayRef = Arc::new(StringArray::from_iter_values(texts));
+            let texts = arrow::compute::cast(&texts, &data_type)?;
+            Ok(RecordBatch::try_new(Arc::clone(&schema), vec![texts])?)
+        });
+        let batches = batches.collect::<Result<Vec<_>>>()?;
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let partitioning = Partitioning::Hash(vec![col("t", &schema)?], 4);
+        let exec = RepartitionExec::try_new(input, partitioning)?;
+        let batches = collect(Arc::new(exec), Arc::new(TaskContext::default())).await?;
+        let rows = batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>();
+        assert_eq!(rows.iter().sum::<usize>(), 32 * ROWS);
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn long_rows_do_not_wait_for_a_full_batch() -> Result<()> {
+        const LENGTH: usize = 4096;
+        for view in [false, true] {
+            // About 8000 rows for each partition, less than a full batch.
+            assert_eq!(rows_of_batches_with_texts(20, view).await?.len(), 4);
+
+            let rows = rows_of_batches_with_texts(LENGTH, view).await?;
+            let most = MAX_BUFFERED_BYTES / 4 / LENGTH;
+            assert!(rows.iter().all(|rows| *rows <= most), "{rows:?}");
+            // They still wait for as many as fit.
+            assert!(rows.len() <= 12, "{rows:?}");
+        }
         Ok(())
     }
 

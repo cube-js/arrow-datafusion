@@ -134,6 +134,16 @@ impl LimitedBatchCoalescer {
         Ok(())
     }
 
+    /// Complete the current buffered batch, if any, before it has the target number of rows
+    pub(crate) fn finish_buffered_batch(&mut self) -> Result<()> {
+        Ok(self.inner.finish_buffered_batch()?)
+    }
+
+    /// The number of rows that wait for others
+    pub(crate) fn buffered_rows(&self) -> usize {
+        self.inner.get_buffered_rows()
+    }
+
     pub(crate) fn is_finished(&self) -> bool {
         self.finished
     }
