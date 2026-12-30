@@ -663,12 +663,13 @@ impl PartialHashAggregateStream {
                         };
 
                         // Emitting clears the aggregate table, but the states are in
-                        // the batch until all of it is emitted.
-                        let size = hash_table.memory_size()
+                        // the batch until all of it is emitted. That needs no more
+                        // than the table had, unless even an empty one doesn't fit.
+                        let table_size = hash_table.memory_size();
+                        let size = table_size
                             + materialized_group_states.get_array_memory_size();
-                        let resize_result = self
-                            .reservation
-                            .try_resize(size.min(self.reservation.size()));
+                        let size = size.min(self.reservation.size()).max(table_size);
+                        let resize_result = self.reservation.try_resize(size);
 
                         if let Err(e) = resize_result {
                             return Self::break_with_err(e);
