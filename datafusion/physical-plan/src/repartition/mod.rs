@@ -278,6 +278,8 @@ struct SharedCoalescer {
 const MAX_BUFFERED_BYTES: usize = 64 << 20;
 /// Batches of this size are large enough, however many output partitions there are.
 const MIN_BUFFERED_BYTES: usize = 1 << 20;
+/// Most bytes of an input batch that an input task copies at once.
+const MAX_COPIED_BYTES: usize = 8 << 20;
 
 struct BufferedRows {
     coalescer: LimitedBatchCoalescer,
@@ -311,6 +313,20 @@ impl BufferedRows {
         self.bytes = 0;
         self.coalescer.finish_buffered_batch()
     }
+}
+
+/// Splits a batch into pieces of which copies can be held at once.
+fn split_to_copy(batch: RecordBatch) -> Vec<RecordBatch> {
+    let rows = batch.num_rows();
+    let pieces = sliced_size(&batch).div_ceil(MAX_COPIED_BYTES);
+    if pieces <= 1 {
+        return vec![batch];
+    }
+    let step = rows.div_ceil(pieces).max(1);
+    let starts = (0..rows).step_by(step);
+    starts
+        .map(|start| batch.slice(start, step.min(rows - start)))
+        .collect()
 }
 
 /// The bytes of the rows of a batch, whose arrays may be parts of larger ones.
@@ -2209,22 +2225,29 @@ impl RepartitionExec {
                 continue;
             }
 
-            for res in partitioner.partition_iter(batch)? {
-                let (partition, batch) = res?;
+            // Round robin passes batches on as they are, others copy the rows.
+            let pieces = match partitioner.state {
+                BatchPartitionerState::RoundRobin { .. } => vec![batch],
+                _ => split_to_copy(batch),
+            };
+            for batch in pieces {
+                for res in partitioner.partition_iter(batch)? {
+                    let (partition, batch) = res?;
 
-                let timer = metrics.send_time[partition].timer();
-                // if there is still a receiver, send to it
-                if let Some(output_channel) = output_channels.get_mut(&partition) {
-                    for batch in output_channel.coalesce(batch)? {
-                        if output_channel.send(batch).await.is_err() {
-                            // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
-                            // so ignore this channel from now on.
-                            output_channels.remove(&partition);
-                            break;
+                    let timer = metrics.send_time[partition].timer();
+                    // if there is still a receiver, send to it
+                    if let Some(output_channel) = output_channels.get_mut(&partition) {
+                        for batch in output_channel.coalesce(batch)? {
+                            if output_channel.send(batch).await.is_err() {
+                                // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
+                                // so ignore this channel from now on.
+                                output_channels.remove(&partition);
+                                break;
+                            }
                         }
                     }
+                    timer.done();
                 }
-                timer.done();
             }
 
             // If the input stream is endless, we may spin forever and

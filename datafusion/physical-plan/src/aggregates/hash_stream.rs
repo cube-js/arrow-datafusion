@@ -652,15 +652,6 @@ impl PartialHashAggregateStream {
                         let _timer = elapsed_compute.timer();
                         let state_batch_result = hash_table.take_state_batch();
 
-                        // Emitting clears the aggregate table and releases its
-                        // accumulated memory. Update the reservation accordingly.
-                        let resize_result =
-                            self.reservation.try_resize(hash_table.memory_size());
-
-                        if let Err(e) = resize_result {
-                            return Self::break_with_err(e);
-                        }
-
                         let materialized_group_states = match state_batch_result {
                             Ok(Some(batch)) => batch,
                             Ok(None) => {
@@ -670,6 +661,18 @@ impl PartialHashAggregateStream {
                             }
                             Err(e) => return Self::break_with_err(e),
                         };
+
+                        // Emitting clears the aggregate table, but the states are in
+                        // the batch until all of it is emitted.
+                        let size = hash_table.memory_size()
+                            + materialized_group_states.get_array_memory_size();
+                        let resize_result = self
+                            .reservation
+                            .try_resize(size.min(self.reservation.size()));
+
+                        if let Err(e) = resize_result {
+                            return Self::break_with_err(e);
+                        }
 
                         return ControlFlow::Continue(
                             PartialHashAggregateState::EmittingOnMemoryPressure {
@@ -727,6 +730,10 @@ impl PartialHashAggregateStream {
 
         let (output_batch, next_state) = if batch.num_rows() <= self.batch_size {
             // Last batch to output, go back to `ReadingInput`
+            let size = hash_table.memory_size().min(self.reservation.size());
+            if let Err(e) = self.reservation.try_resize(size) {
+                return Self::break_with_err(e);
+            }
             (
                 batch,
                 PartialHashAggregateState::ReadingInput { hash_table },
