@@ -87,7 +87,10 @@ where
 
         match emit_to {
             EmitTo::All => {
-                self.seen.clear();
+                // Release the capacity, not just the entries: `size()` reports
+                // capacity, and the aggregate streams rely on it dropping after
+                // emitting everything.
+                self.seen = HashSet::default();
             }
             EmitTo::First(n) => {
                 let mut remaining = HashSet::default();
@@ -127,9 +130,14 @@ where
                 all_values[pos] = value;
                 cursors[group_idx] += 1;
             }
-            self.counts.clear();
+            // Release the capacity, see `evaluate`.
+            self.seen = HashSet::default();
+            self.counts = Vec::new();
         } else {
-            let mut remaining = HashSet::default();
+            let mut remaining = HashSet::with_capacity_and_hasher(
+                self.seen.len().saturating_sub(total as usize),
+                RandomState::default(),
+            );
             for (group_idx, value) in self.seen.drain() {
                 if group_idx < num_emitted {
                     let pos = cursors[group_idx] as usize;
@@ -299,6 +307,34 @@ mod tests {
             result.as_any().downcast_ref::<Int64Array>().unwrap(),
             &Int64Array::from(vec![0, 0])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn emitting_all_groups_releases_memory() -> Result<()> {
+        let values = Arc::new(Int32Array::from_iter_values(0..10_000)) as ArrayRef;
+        let group_indices = (0..10_000).collect::<Vec<_>>();
+        let mut acc = PrimitiveDistinctCountGroupsAccumulator::<Int32Type>::new();
+        let empty = acc.size();
+
+        for emit in [
+            |acc: &mut PrimitiveDistinctCountGroupsAccumulator<Int32Type>| {
+                acc.state(EmitTo::All).map(|_| ())
+            },
+            |acc: &mut PrimitiveDistinctCountGroupsAccumulator<Int32Type>| {
+                acc.evaluate(EmitTo::All).map(|_| ())
+            },
+        ] {
+            acc.update_batch(
+                std::slice::from_ref(&values),
+                &group_indices,
+                None,
+                group_indices.len(),
+            )?;
+            assert!(acc.size() > empty + 10_000 * size_of::<(usize, i32)>());
+            emit(&mut acc)?;
+            assert_eq!(acc.size(), empty);
+        }
         Ok(())
     }
 }
